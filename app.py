@@ -361,98 +361,40 @@ def analyze_market(symbol, market, hub, settings):
     bear_engulf = cur.close<cur.open and prev.close>prev.open and cur.close<=prev.open and cur.open>=prev.close
     add("M5 candle confirmation", bull_engulf or bear_engulf, "Bullish engulfing" if bull_engulf else "Bearish engulfing" if bear_engulf else "No qualifying engulfing candle")
 
-    # Candidate engines: continuation follows aligned HTF; reversal requires
-    # M15 and M5 to agree against HTF. Secondary confirmations are scored,
-    # not all forced to be true at the same time.
+    side = None
+    if directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and bull_engulf:
+        side="BUY"
+    elif directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf:
+        side="SELL"
+    # Lower-timeframe opposition is treated as a reversal watch, never an automatic countertrend entry.
     ltf_biases = [tf_info["M15"]["bias"], tf_info["M5"]["bias"]]
-    ltf_direction = ltf_biases[0] if ltf_biases[0] == ltf_biases[1] and ltf_biases[0] in ("BULLISH", "BEARISH") else None
+    reversal_watch = directional in ("BULLISH", "BEARISH") and any(b not in (directional, "NEUTRAL") for b in ltf_biases)
+    add("LTF reversal / continuation", not reversal_watch, "M15/M5 agree with H4/H1 narrative" if not reversal_watch else f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; wait for confirmed shift")
     vp_location = "UNAVAILABLE"
     if vp_ok:
         vp_location = "ABOVE VAH" if price > vp["VAH"] else "BELOW VAL" if price < vp["VAL"] else "INSIDE VALUE AREA"
-
-    def side_evidence(candidate):
-        is_buy = candidate == "BUY"
-        sweep = sweep_bull if is_buy else sweep_bear
-        shift = bull_mss if is_buy else bear_mss
-        candle = bull_engulf if is_buy else bear_engulf
-        zone_ok = (zone == "DISCOUNT") if is_buy else (zone == "PREMIUM")
-        vp_ok_side = (vp_location == "BELOW VAL") if is_buy else (vp_location == "ABOVE VAH")
-        poi_ok = bool((fvg and fvg.get("type") == ("BULLISH FVG" if is_buy else "BEARISH FVG")) or
-                      (ob and ob.get("type") == ("BULLISH OB" if is_buy else "BEARISH OB")))
-        triggers = sum((bool(sweep), bool(shift), bool(candle)))
-        location_ok = zone_ok or vp_ok_side or poi_ok
-        return {"sweep":bool(sweep), "mss":bool(shift), "candle":bool(candle),
-                "triggers":triggers, "location":location_ok, "zone":zone_ok,
-                "vp":vp_ok_side, "poi":poi_ok}
-
-    side = None
-    setup_type = "NONE"
-    setup_grade = "WAIT"
-    evidence = {}
-    # First preference: continuation in the H4/H1 direction.
-    if directional in ("BULLISH", "BEARISH"):
-        candidate = "BUY" if directional == "BULLISH" else "SELL"
-        ev = side_evidence(candidate)
-        if ev["triggers"] >= 2 and ev["location"] and session_ok:
-            side, evidence, setup_type = candidate, ev, "CONTINUATION"
-    # Reversal engine: both execution timeframes must agree against HTF,
-    # with at least two independent triggers and a valid location.
-    if side is None and directional in ("BULLISH", "BEARISH") and ltf_direction in ("BULLISH", "BEARISH") and ltf_direction != directional:
-        candidate = "BUY" if ltf_direction == "BULLISH" else "SELL"
-        ev = side_evidence(candidate)
-        if ev["triggers"] >= 2 and ev["location"] and session_ok:
-            side, evidence, setup_type = candidate, ev, "REVERSAL"
-    # When HTF is mixed, allow a conservative LTF setup only if M15/M5 agree.
-    if side is None and directional == "MIXED" and ltf_direction in ("BULLISH", "BEARISH"):
-        candidate = "BUY" if ltf_direction == "BULLISH" else "SELL"
-        ev = side_evidence(candidate)
-        if ev["triggers"] == 3 and ev["location"] and session_ok:
-            side, evidence, setup_type = candidate, ev, "INDEPENDENT LTF"
-
-    if side:
-        aligned = (directional == ("BULLISH" if side == "BUY" else "BEARISH"))
-        setup_grade = "STRONG SETUP" if evidence["triggers"] == 3 and aligned and evidence["location"] else "VALID SETUP"
-    reversal_watch = directional in ("BULLISH", "BEARISH") and ltf_direction in ("BULLISH", "BEARISH") and ltf_direction != directional
-    add("LTF reversal / continuation", side is not None or not reversal_watch,
-        f"{setup_type} candidate accepted: M15={ltf_biases[0]}, M5={ltf_biases[1]}" if side else
-        (f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; reversal conditions incomplete" if reversal_watch else "No confirmed lower-timeframe conflict"))
     add("Volume Profile location", vp_ok, f"Current price is {vp_location}" if vp_ok else "No usable volume profile", warning=not vp_ok)
-
-    # Structural invalidation with ATR buffer. Targets use the nearest valid
-    # external H4 swing; if unavailable, the closest valid H4 range extreme.
+    # Stops beyond latest local extreme plus ATR safety buffer.
     atr_series = _atr(m5, settings.get("atr_period",14))
     atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else None
     entry, sl, tp1, tp2 = price, None, None, None
-    if side and atr and atr > 0:
+    if side and atr and atr>0:
         recent = m5.tail(24)
-        buffer = atr * 0.20
-        sl = float(recent.low.min()-buffer) if side == "BUY" else float(recent.high.max()+buffer)
-        direction_sign = 1 if side == "BUY" else -1
-        liquidity_target = h4_liq["BSL"] if side == "BUY" else h4_liq["SSL"]
-        if liquidity_target is None or (float(liquidity_target)-entry)*direction_sign <= 0:
-            highs, lows = _swings(h4.tail(180))
-            candidates = [v for _, v in (highs if side == "BUY" else lows)
-                          if (v-entry)*direction_sign > 0]
-            if candidates:
-                liquidity_target = min(candidates, key=lambda v: abs(v-entry))
+        buffer = atr*0.20
+        sl = float(recent.low.min()-buffer) if side=="BUY" else float(recent.high.max()+buffer)
+        # Targets are taken directly from market structure and liquidity.
+        liquidity_target = h4_liq["BSL"] if side=="BUY" else h4_liq["SSL"]
+        direction_sign = 1 if side=="BUY" else -1
         if liquidity_target is not None and (float(liquidity_target)-entry)*direction_sign > 0:
             tp2 = float(liquidity_target)
             tp1 = entry + (tp2-entry)*0.5
-    plan_ok = bool(side and sl is not None and tp2 is not None and
-                    (entry-sl)*(1 if side == "BUY" else -1) > 0)
-    add("ATR / stop integrity", atr is not None and atr > 0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
-    add("Liquidity target", tp2 is not None, "Nearest valid external H4 liquidity/swing target identified" if tp2 is not None else "No valid external liquidity target identified")
+    add("ATR / stop integrity", atr is not None and atr>0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
+    add("Liquidity target", tp2 is not None, "Structural liquidity target identified" if tp2 is not None else "No valid external liquidity target identified")
 
-    passed_hard = bool(side and plan_ok and session_ok)
-    status = setup_grade if passed_hard else "WAIT / NO TRADE"
-    reason = (f"{setup_type}: {evidence['triggers']}/3 execution confirmations; "
-              f"location={'valid' if evidence['location'] else 'not valid'}; structural plan ready" if passed_hard else
-              "Waiting for at least two aligned execution confirmations, a valid location, and a usable structural trade plan")
-    if side is None or not passed_hard:
-        side = "WAIT"
-        if not passed_hard:
-            entry = None
-            sl = tp1 = tp2 = None
+    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and sl is not None and tp2 is not None and session_ok and not reversal_watch
+    status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
+    reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
+    if side is None: side = "WAIT"
     chart = m15.tail(120)
     source_names = sorted(set(m.get("source","") for m in metas.values() if m.get("source") not in ["","Unavailable"]))
     # Stage health is graded independently: warnings/soft conflicts do not erase successful checks.
@@ -472,8 +414,6 @@ def analyze_market(symbol, market, hub, settings):
     ]
     return {
         "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
-        "current_price":price,"price_time":str(m5.index[-1]),"price_source":metas.get("M5",{}).get("source","Unavailable"),
-        "setup_type":setup_type,"setup_grade":setup_grade,"evidence":evidence,
         "sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -485,7 +425,6 @@ def analyze_market(symbol, market, hub, settings):
 def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
-            "current_price":None,"price_time":"N/A","price_source":"Unavailable",
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
@@ -518,7 +457,7 @@ def apply_theme():
     """, unsafe_allow_html=True)
 
 def render_signal(r):
-    color = "#4bc58a" if r["status"]=="STRONG SETUP" else "#d9a441"
+    color = "#4bc58a" if r["status"]=="CONFIRMED SETUP" else "#d9a441"
     st.markdown(f"""
     <div style="background:#10141c;border:1px solid {color};border-radius:14px;padding:18px;margin:10px 0;">
       <div style="color:#aaa;font-size:11px;letter-spacing:2px;">TRADE DECISION · {r['symbol']}</div>
@@ -531,7 +470,7 @@ def render_signal(r):
         col.metric(label, f"{val:.5f}" if isinstance(val,(int,float)) else "—")
     x,y = st.columns(2)
     x.metric("SESSION", r.get("session","N/A"))
-    y.metric("SETUP", r.get("setup_type", "STRUCTURE + LIQUIDITY"))
+    y.metric("SETUP", "STRUCTURE + LIQUIDITY")
 
 def render_stage(stage):
     passed = stage["passed"]
@@ -573,6 +512,8 @@ if "settings" not in st.session_state:
     st.session_state.settings = DEFAULT_SETTINGS.copy()
 if "last_analysis" not in st.session_state:
     st.session_state.last_analysis = None
+if "qualified_trade_scan" not in st.session_state:
+    st.session_state.qualified_trade_scan = None
 if "data_hub" not in st.session_state:
     st.session_state.data_hub = MarketDataHub()
 
@@ -595,8 +536,9 @@ with st.sidebar:
     st.session_state.settings["partial_pct"] = st.slider("TP1 partial close (%)", 10, 90, int(st.session_state.settings["partial_pct"]), 5)
     st.divider()
     run = st.button("▶ RUN FULL ANALYSIS", type="primary", use_container_width=True)
+    scan = st.button("🔎 SCAN QUALIFIED TRADES", use_container_width=True)
     check = st.button("CHECK DATA CONNECTIONS", use_container_width=True)
-    st.caption("The system analyzes only the selected symbol. No automatic order execution.")
+    st.caption("Full analysis runs on the selected symbol; the scan checks every supported market. No automatic order execution.")
 
 st.markdown("### MARKET OVERVIEW")
 now_local = datetime.now(ZoneInfo("Africa/Cairo"))
@@ -605,6 +547,7 @@ c1.metric("LOCAL TIME", now_local.strftime("%H:%M:%S"))
 c2.metric("MARKET", asset_class.upper())
 c3.metric("SELECTED SYMBOL", symbol)
 c4.metric("ENGINE", "READY")
+
 
 hub: MarketDataHub = st.session_state.data_hub
 
@@ -620,32 +563,72 @@ if run:
         result = analyze_market(symbol, MARKETS[symbol], hub, st.session_state.settings)
         st.session_state.last_analysis = result
 
+if scan:
+    scan_symbols = list(MARKETS.keys())
+    qualified = []
+    scan_errors = []
+    progress = st.progress(0, text="Starting market-wide scan...")
+    status_line = st.empty()
+    for index, scan_symbol in enumerate(scan_symbols, start=1):
+        status_line.caption(f"Scanning {scan_symbol} ({index}/{len(scan_symbols)})")
+        try:
+            scan_result = analyze_market(
+                scan_symbol, MARKETS[scan_symbol], hub, st.session_state.settings
+            )
+            # Only publish executable, fully confirmed BUY/SELL setups.
+            if (
+                scan_result.get("status") == "CONFIRMED SETUP"
+                and scan_result.get("side") in ("BUY", "SELL")
+                and all(scan_result.get(k) is not None for k in ("entry", "sl", "tp1", "tp2"))
+            ):
+                qualified.append(scan_result)
+        except Exception as exc:
+            scan_errors.append(f"{scan_symbol}: {str(exc)[:160]}")
+        progress.progress(index / len(scan_symbols), text=f"Scanned {index}/{len(scan_symbols)} markets")
+    progress.empty()
+    status_line.empty()
+    st.session_state.qualified_trade_scan = {
+        "results": qualified,
+        "errors": scan_errors,
+        "scanned": len(scan_symbols),
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+
+# Market-wide qualified setups are kept visible until the next scan.
+scan_state = st.session_state.qualified_trade_scan
+if scan_state is not None:
+    st.markdown("### QUALIFIED TRADING PAIRS")
+    st.caption(
+        f"Last scan: {scan_state['time']} · Markets scanned: {scan_state['scanned']} · "
+        f"Confirmed setups: {len(scan_state['results'])}"
+    )
+    if scan_state["results"]:
+        for setup in scan_state["results"]:
+            side_color = "#36c98f" if setup["side"] == "BUY" else "#ff6262"
+            st.markdown(
+                f'''<div class="bp-card" style="border-left:4px solid {side_color};margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <strong style="font-size:18px;">{setup['symbol']}</strong>
+                <strong style="color:{side_color};">{setup['side']} · CONFIRMED SETUP</strong></div>
+                <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;">
+                <span>ENTRY <b>{setup['entry']:.5f}</b></span>
+                <span>SL <b>{setup['sl']:.5f}</b></span>
+                <span>TP1 <b>{setup['tp1']:.5f}</b></span>
+                <span>TP2 <b>{setup['tp2']:.5f}</b></span></div>
+                <small>{setup.get('analysis_time','')} · {setup.get('source','')}</small></div>''',
+                unsafe_allow_html=True,
+            )
+    else:
+        st.info("No pair has completed every mandatory entry condition. No trade is currently qualified.")
+    if scan_state["errors"]:
+        with st.expander("Scan data errors"):
+            for error in scan_state["errors"]:
+                st.caption(error)
+
+
 result = st.session_state.last_analysis
 if result is not None and result.get("symbol") != symbol:
     result = None
-
-# Current-price panel: latest available M5 close from the selected analysis feed.
-if result is not None and result.get("current_price") is not None:
-    current_price = float(result["current_price"])
-    price_text = f"{current_price:,.5f}" if MARKETS[symbol]["class"] == "Forex" else f"{current_price:,.2f}"
-    st.markdown(f"""
-    <div style="background:linear-gradient(110deg,#10141c,#17140d);border:1.5px solid #b18b3d;
-                border-radius:14px;padding:16px 20px;margin:14px 0 18px 0;box-shadow:0 0 18px #b18b3d18;">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-        <div>
-          <div style="font-size:11px;letter-spacing:2px;color:#b9a16a;">CURRENT MARKET PRICE · {symbol}</div>
-          <div style="font-family:Orbitron,Inter,sans-serif;font-size:clamp(27px,5vw,38px);font-weight:800;color:#e4c36e;margin-top:5px;">{price_text}</div>
-        </div>
-        <div style="text-align:right;color:#aaa;font-size:11px;line-height:1.8;">
-          <div>PRICE SOURCE · {result.get('price_source','Unavailable')}</div>
-          <div>LAST M5 UPDATE · {result.get('price_time','N/A')}</div>
-        </div>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-elif result is not None:
-    st.info("Current price unavailable: no valid M5 quote was returned by the data providers.")
-
 if result is None:
     st.info("Select a market and press **RUN FULL ANALYSIS** to start the institutional workflow.")
     st.markdown("#### ANALYSIS WORKFLOW")
