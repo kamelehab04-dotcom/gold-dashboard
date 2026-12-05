@@ -472,6 +472,7 @@ def analyze_market(symbol, market, hub, settings):
     ]
     return {
         "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
+        "current_price":price,"price_time":str(m5.index[-1]),"price_source":metas.get("M5",{}).get("source","Unavailable"),
         "setup_type":setup_type,"setup_grade":setup_grade,"evidence":evidence,
         "sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
@@ -484,6 +485,7 @@ def analyze_market(symbol, market, hub, settings):
 def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
+            "current_price":None,"price_time":"N/A","price_source":"Unavailable",
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
@@ -621,6 +623,29 @@ if run:
 result = st.session_state.last_analysis
 if result is not None and result.get("symbol") != symbol:
     result = None
+
+# Current-price panel: latest available M5 close from the selected analysis feed.
+if result is not None and result.get("current_price") is not None:
+    current_price = float(result["current_price"])
+    price_text = f"{current_price:,.5f}" if MARKETS[symbol]["class"] == "Forex" else f"{current_price:,.2f}"
+    st.markdown(f"""
+    <div style="background:linear-gradient(110deg,#10141c,#17140d);border:1.5px solid #b18b3d;
+                border-radius:14px;padding:16px 20px;margin:14px 0 18px 0;box-shadow:0 0 18px #b18b3d18;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div style="font-size:11px;letter-spacing:2px;color:#b9a16a;">CURRENT MARKET PRICE · {symbol}</div>
+          <div style="font-family:Orbitron,Inter,sans-serif;font-size:clamp(27px,5vw,38px);font-weight:800;color:#e4c36e;margin-top:5px;">{price_text}</div>
+        </div>
+        <div style="text-align:right;color:#aaa;font-size:11px;line-height:1.8;">
+          <div>PRICE SOURCE · {result.get('price_source','Unavailable')}</div>
+          <div>LAST M5 UPDATE · {result.get('price_time','N/A')}</div>
+        </div>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+elif result is not None:
+    st.info("Current price unavailable: no valid M5 quote was returned by the data providers.")
+
 if result is None:
     st.info("Select a market and press **RUN FULL ANALYSIS** to start the institutional workflow.")
     st.markdown("#### ANALYSIS WORKFLOW")
