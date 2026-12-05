@@ -10,7 +10,7 @@ def _atr(df, period=14):
     tr = pd.concat([h-l, (h-c.shift()).abs(), (l-c.shift()).abs()], axis=1).max(axis=1)
     return tr.rolling(period).mean()
 
-def _swings(df, left=3, right=3)
+def _swings(df, left=3, right=3):
     highs, lows = [], []
     h, l = df.high.values, df.low.values
     for i in range(left, len(df)-right):
