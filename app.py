@@ -318,6 +318,25 @@ def analyze_market(symbol, market, hub, settings):
     if not data_ok:
         return _empty_result(symbol, metas, errors, tf_info, checklist)
 
+    # Reject stale market feeds before evaluating a setup. Crypto needs tighter freshness.
+    now_utc = pd.Timestamp.now(tz="UTC")
+    freshness_limits = {"D1": 48*60, "H4": 12*60, "H1": 180, "M15": 60,
+                        "M5": 20 if market["class"] == "Crypto" else 60}
+    stale_details = []
+    for tf in required:
+        stamp = pd.Timestamp(frames[tf].index[-1])
+        stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+        age_minutes = max(0.0, (now_utc - stamp).total_seconds() / 60.0)
+        if age_minutes > freshness_limits[tf]:
+            stale_details.append(f"{tf} candle is {age_minutes:.0f} min old (limit {freshness_limits[tf]} min)")
+    freshness_ok = not stale_details
+    add("Data freshness", freshness_ok, "All timeframe candles are fresh" if freshness_ok else "Stale feed: " + "; ".join(stale_details))
+    if not freshness_ok:
+        stale_result = _empty_result(symbol, metas, errors + stale_details, tf_info, checklist)
+        stale_result["status"] = "STALE DATA — NO TRADE"
+        stale_result["reason"] = "Market data is too old for a reliable entry; refresh the provider before evaluating a trade."
+        return stale_result
+
     d1, h4, h1, m15, m5 = [frames[t] for t in required]
     d1b, h4b, h1b = tf_info["D1"]["bias"], tf_info["H4"]["bias"], tf_info["H1"]["bias"]
     # H4/H1 define the active higher-timeframe narrative; D1 is contextual.
@@ -354,22 +373,71 @@ def analyze_market(symbol, market, hub, settings):
         return bool(len(window) and last.close < window.low.min() and last.close < last.open)
     bull_mss = mss(m5,"BUY") or mss(m15,"BUY")
     bear_mss = mss(m5,"SELL") or mss(m15,"SELL")
-    add("MSS / CHoCH", bull_mss or bear_mss, "Bullish structure shift" if bull_mss else "Bearish structure shift" if bear_mss else "No valid displacement break")
+    # Detect a recent confirmed structure break, not only a break on the very last candle.
+    # Use closed candles (-2 onward) so a forming M5 candle cannot create a false signal.
+    def recent_break(df, side, bars=4, window=18):
+        end = len(df) - 1  # exclude the latest possibly-forming candle
+        for pos in range(end - 1, max(window, end - bars) - 1, -1):
+            prior = df.iloc[max(0, pos-window):pos]
+            candle = df.iloc[pos]
+            if len(prior) < window:
+                continue
+            if side == "BUY" and candle.close > prior.high.max() and candle.close > candle.open:
+                return True, float(prior.high.max())
+            if side == "SELL" and candle.close < prior.low.min() and candle.close < candle.open:
+                return True, float(prior.low.min())
+        return False, None
+
+    recent_bull_break, bull_break_level = recent_break(m5, "BUY")
+    recent_bear_break, bear_break_level = recent_break(m5, "SELL")
+    bull_mss = bull_mss or recent_bull_break
+    bear_mss = bear_mss or recent_bear_break
+    add("MSS / CHoCH", bull_mss or bear_mss, "Recent bullish structure break" if recent_bull_break else "Recent bearish structure break" if recent_bear_break else "Bullish structure shift" if bull_mss else "Bearish structure shift" if bear_mss else "No valid displacement break")
     # Candle confirmation: engulfing or strong rejection wick/body ratio.
     prev, cur = m5.iloc[-2], m5.iloc[-1]
     bull_engulf = cur.close>cur.open and prev.close<prev.open and cur.close>=prev.open and cur.open<=prev.close
     bear_engulf = cur.close<cur.open and prev.close>prev.open and cur.close<=prev.open and cur.open>=prev.close
     add("M5 candle confirmation", bull_engulf or bear_engulf, "Bullish engulfing" if bull_engulf else "Bearish engulfing" if bear_engulf else "No qualifying engulfing candle")
 
+    # Two valid entry paths: classic sweep/reversal, or early trend-continuation
+    # after a recent BOS with displacement and a controlled distance from the break.
+    signal_candle = m5.iloc[-2]  # last closed M5 candle
+    candle_range = max(float(signal_candle.high - signal_candle.low), 1e-12)
+    body_ratio = abs(float(signal_candle.close - signal_candle.open)) / candle_range
+    close_near_low = (float(signal_candle.close) - float(signal_candle.low)) / candle_range <= 0.28
+    close_near_high = (float(signal_candle.high) - float(signal_candle.close)) / candle_range <= 0.28
+    bearish_displacement = signal_candle.close < signal_candle.open and body_ratio >= 0.55 and close_near_low
+    bullish_displacement = signal_candle.close > signal_candle.open and body_ratio >= 0.55 and close_near_high
+    atr_probe = _atr(m5, settings.get("atr_period",14))
+    atr_probe_value = float(atr_probe.iloc[-2]) if len(atr_probe) > 1 and pd.notna(atr_probe.iloc[-2]) else None
+    max_chase_atr = float(settings.get("max_chase_atr", 1.25))
+    bear_distance = abs(price - bear_break_level) if bear_break_level is not None else None
+    bull_distance = abs(price - bull_break_level) if bull_break_level is not None else None
+    bear_continuation = bool(
+        directional == "BEARISH" and recent_bear_break and bearish_displacement
+        and atr_probe_value and bear_distance is not None
+        and price < bear_break_level and bear_distance <= atr_probe_value * max_chase_atr
+    )
+    bull_continuation = bool(
+        directional == "BULLISH" and recent_bull_break and bullish_displacement
+        and atr_probe_value and bull_distance is not None
+        and price > bull_break_level and bull_distance <= atr_probe_value * max_chase_atr
+    )
+    classic_buy = directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and bull_engulf
+    classic_sell = directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf
     side = None
-    if directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and bull_engulf:
-        side="BUY"
-    elif directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf:
-        side="SELL"
+    setup_type = "NONE"
+    if classic_buy or bull_continuation:
+        side, setup_type = "BUY", "SWEEP REVERSAL" if classic_buy else "EARLY BOS CONTINUATION"
+    elif classic_sell or bear_continuation:
+        side, setup_type = "SELL", "SWEEP REVERSAL" if classic_sell else "EARLY BOS CONTINUATION"
     # Lower-timeframe opposition is treated as a reversal watch, never an automatic countertrend entry.
     ltf_biases = [tf_info["M15"]["bias"], tf_info["M5"]["bias"]]
     reversal_watch = directional in ("BULLISH", "BEARISH") and any(b not in (directional, "NEUTRAL") for b in ltf_biases)
-    add("LTF reversal / continuation", not reversal_watch, "M15/M5 agree with H4/H1 narrative" if not reversal_watch else f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; wait for confirmed shift")
+    # A confirmed recent BOS continuation is allowed to resolve a lagging LTF bias conflict.
+    ltf_conflict_resolved = (side == "SELL" and bear_continuation) or (side == "BUY" and bull_continuation)
+    reversal_watch = reversal_watch and not ltf_conflict_resolved
+    add("LTF reversal / continuation", not reversal_watch, f"{setup_type}: recent closed-candle BOS + displacement" if ltf_conflict_resolved else "M15/M5 agree with H4/H1 narrative" if not reversal_watch else f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; wait for confirmed shift")
     vp_location = "UNAVAILABLE"
     if vp_ok:
         vp_location = "ABOVE VAH" if price > vp["VAH"] else "BELOW VAL" if price < vp["VAL"] else "INSIDE VALUE AREA"
@@ -394,6 +462,36 @@ def analyze_market(symbol, market, hub, settings):
     passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and sl is not None and tp2 is not None and session_ok and not reversal_watch
     status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
     reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
+
+    # Dual execution plans: immediate MARKET plan only for a fully confirmed setup;
+    # conditional STOP plan for a fresh BOS + displacement when no market entry qualifies.
+    market_order = None
+    if passed_hard:
+        market_order = {"type":"MARKET", "side":side, "entry":float(entry), "sl":float(sl),
+                        "tp1":float(tp1), "tp2":float(tp2), "status":"READY",
+                        "reason":"All mandatory execution checks passed"}
+
+    pending_order = None
+    pending_side = "BUY" if directional == "BULLISH" else "SELL" if directional == "BEARISH" else None
+    pending_break = recent_bull_break if pending_side == "BUY" else recent_bear_break if pending_side == "SELL" else False
+    pending_displacement = bullish_displacement if pending_side == "BUY" else bearish_displacement if pending_side == "SELL" else False
+    if (market_order is None and pending_side and pending_break and pending_displacement
+            and atr_probe_value and atr_probe_value > 0 and session_ok and not reversal_watch):
+        # Stop entry is placed beyond the last fully closed M5 candle, never at market.
+        trigger_buffer = max(atr_probe_value * 0.05, float(market.get("pip", 0.0001)) * 2)
+        trigger = float(signal_candle.high + trigger_buffer) if pending_side == "BUY" else float(signal_candle.low - trigger_buffer)
+        pending_sl = float(m5.tail(24).low.min() - atr_probe_value * 0.20) if pending_side == "BUY" else float(m5.tail(24).high.max() + atr_probe_value * 0.20)
+        target = h4_liq.get("BSL") if pending_side == "BUY" else h4_liq.get("SSL")
+        sign = 1 if pending_side == "BUY" else -1
+        if target is not None and (float(target) - trigger) * sign > 0 and (trigger - pending_sl) * sign > 0:
+            pending_tp2 = float(target)
+            pending_tp1 = trigger + (pending_tp2 - trigger) * 0.5
+            pending_order = {"type":"PENDING STOP", "side":pending_side, "entry":trigger,
+                             "sl":pending_sl, "tp1":pending_tp1, "tp2":pending_tp2,
+                             "status":"WAITING FOR TRIGGER",
+                             "cancel_if":"Cancel if price invalidates the BOS before activation",
+                             "reason":"Fresh closed-candle BOS + displacement; trigger required"}
+
     if side is None: side = "WAIT"
     chart = m15.tail(120)
     source_names = sorted(set(m.get("source","") for m in metas.values() if m.get("source") not in ["","Unavailable"]))
@@ -407,7 +505,7 @@ def analyze_market(symbol, market, hub, settings):
                 "detail":f"{passed_count}/{total} checks passed" + (f" · {warning_count} informational warning(s)" if warning_count else "")}
     by_name = {x["name"]:x for x in checklist}
     stages = [
-        stage("CONTEXT", [by_name[n] for n in ["Multi-timeframe data","HTF alignment","Trading session"]]),
+        stage("CONTEXT", [by_name[n] for n in ["Multi-timeframe data","Data freshness","HTF alignment","Trading session"]]),
         stage("NARRATIVE", [by_name[n] for n in ["Liquidity sweep","Institutional POI","Volume Profile","Premium / Discount","Volume Profile location"]]),
         stage("EXECUTION", [by_name[n] for n in ["MSS / CHoCH","M5 candle confirmation","LTF reversal / continuation"]]),
         stage("TRADE PLAN", [by_name[n] for n in ["ATR / stop integrity","Liquidity target"]]),
@@ -415,9 +513,10 @@ def analyze_market(symbol, market, hub, settings):
     return {
         "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
         "sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,
+        "market_order":market_order,"pending_order":pending_order,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,
+        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
@@ -425,6 +524,7 @@ def analyze_market(symbol, market, hub, settings):
 def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
+            "market_order":None,"pending_order":None,
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
@@ -610,6 +710,7 @@ if scan_state is not None:
                 <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <strong style="font-size:18px;">{setup['symbol']}</strong>
                 <strong style="color:{side_color};">{setup['side']} · CONFIRMED SETUP</strong></div>
+                <small style="display:block;margin-top:6px;color:#d6b45b;">{setup.get('setup_type','STRUCTURE + LIQUIDITY')}</small>
                 <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;">
                 <span>ENTRY <b>{setup['entry']:.5f}</b></span>
                 <span>SL <b>{setup['sl']:.5f}</b></span>
@@ -644,6 +745,32 @@ if result is None:
 else:
     st.markdown("---")
     render_signal(result)
+    st.markdown("### EXECUTION ORDERS · MARKET + PENDING")
+    market_plan = result.get("market_order")
+    pending_plan = result.get("pending_order")
+    order_cols = st.columns(2)
+    with order_cols[0]:
+        if market_plan:
+            color = "#36c98f" if market_plan["side"] == "BUY" else "#ff6262"
+            st.markdown(f"""<div class="bp-card" style="border-left:4px solid {color};">
+            <b style="color:{color};">{market_plan['side']} · MARKET ORDER</b><br>
+            <small>Immediate entry plan · confirmed conditions</small><hr>
+            ENTRY <b>{market_plan['entry']:.5f}</b><br>SL <b>{market_plan['sl']:.5f}</b><br>
+            TP1 <b>{market_plan['tp1']:.5f}</b><br>TP2 <b>{market_plan['tp2']:.5f}</b></div>""", unsafe_allow_html=True)
+        else:
+            st.info("No confirmed market order. The engine will not force an immediate entry.")
+    with order_cols[1]:
+        if pending_plan:
+            color = "#36c98f" if pending_plan["side"] == "BUY" else "#ff6262"
+            st.markdown(f"""<div class="bp-card" style="border-left:4px solid {color};">
+            <b style="color:{color};">{pending_plan['side']} · PENDING STOP</b><br>
+            <small>WAITING FOR TRIGGER · conditional order</small><hr>
+            TRIGGER <b>{pending_plan['entry']:.5f}</b><br>SL <b>{pending_plan['sl']:.5f}</b><br>
+            TP1 <b>{pending_plan['tp1']:.5f}</b><br>TP2 <b>{pending_plan['tp2']:.5f}</b><br>
+            <small>{pending_plan['cancel_if']}</small></div>""", unsafe_allow_html=True)
+        else:
+            st.info("No valid pending trigger currently. Waiting for a fresh BOS + displacement + liquidity target.")
+    st.caption("These are analytical order plans only. No broker order is placed automatically.")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
