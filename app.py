@@ -1,4 +1,469 @@
+"""BLACK PYRAMID — single-file Streamlit application."""
 from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+
+# ===================== CONFIGURATION =====================
+
+MARKETS = {
+    "EURUSD": {"class": "Forex", "description": "Euro / US Dollar", "yahoo": "EURUSD=X", "td": "EUR/USD", "pip": 0.0001},
+    "GBPUSD": {"class": "Forex", "description": "British Pound / US Dollar", "yahoo": "GBPUSD=X", "td": "GBP/USD", "pip": 0.0001},
+    "USDJPY": {"class": "Forex", "description": "US Dollar / Japanese Yen", "yahoo": "JPY=X", "td": "USD/JPY", "pip": 0.01},
+    "AUDUSD": {"class": "Forex", "description": "Australian Dollar / US Dollar", "yahoo": "AUDUSD=X", "td": "AUD/USD", "pip": 0.0001},
+    "USDCAD": {"class": "Forex", "description": "US Dollar / Canadian Dollar", "yahoo": "CAD=X", "td": "USD/CAD", "pip": 0.0001},
+    "USDCHF": {"class": "Forex", "description": "US Dollar / Swiss Franc", "yahoo": "CHF=X", "td": "USD/CHF", "pip": 0.0001},
+    "NZDUSD": {"class": "Forex", "description": "New Zealand Dollar / US Dollar", "yahoo": "NZDUSD=X", "td": "NZD/USD", "pip": 0.0001},
+    "EURGBP": {"class": "Forex", "description": "Euro / British Pound", "yahoo": "EURGBP=X", "td": "EUR/GBP", "pip": 0.0001},
+    "XAUUSD": {"class": "Gold", "description": "Gold / US Dollar", "yahoo": "GC=F", "td": "XAU/USD", "pip": 0.1},
+    "BTCUSD": {"class": "Crypto", "description": "Bitcoin / US Dollar", "yahoo": "BTC-USD", "td": "BTC/USD", "binance": "BTC/USDT", "pip": 1.0},
+    "ETHUSD": {"class": "Crypto", "description": "Ethereum / US Dollar", "yahoo": "ETH-USD", "td": "ETH/USD", "binance": "ETH/USDT", "pip": 0.1},
+    "SOLUSD": {"class": "Crypto", "description": "Solana / US Dollar", "yahoo": "SOL-USD", "td": "SOL/USD", "binance": "SOL/USDT", "pip": 0.01},
+    "XRPUSD": {"class": "Crypto", "description": "XRP / US Dollar", "yahoo": "XRP-USD", "td": "XRP/USD", "binance": "XRP/USDT", "pip": 0.0001},
+}
+TIMEFRAMES = {
+    "D1": {"interval": "1d", "period": "2y"},
+    "H4": {"interval": "1h", "period": "730d", "resample": "4h"},
+    "H1": {"interval": "1h", "period": "730d"},
+    "M15": {"interval": "15m", "period": "60d"},
+    "M5": {"interval": "5m", "period": "60d"},
+}
+DEFAULT_SETTINGS = {
+    "min_rr": 2.0, "risk_pct": 1.0, "account_balance": 10000.0,
+    "session_filter": True, "news_buffer": 15, "partial_pct": 50,
+    "swing_lookback": 80, "atr_period": 14, "vp_lookback": 150,
+}
+
+
+
+# ===================== MARKET DATA PROVIDERS =====================
+
+import os
+from datetime import datetime, timezone
+import pandas as pd
+import requests
+
+class MarketDataHub:
+    """Hybrid market data: Yahoo Finance, Binance via ccxt, Twelve Data."""
+    def __init__(self):
+        self.last_sources = {}
+
+    @staticmethod
+    def _normalize(df):
+        if df is None or df.empty:
+            return None
+        x = df.copy()
+        x.columns = [str(c).lower().replace(" ", "_") for c in x.columns]
+        if isinstance(x.columns, pd.MultiIndex):
+            x.columns = [str(c[0]).lower() for c in x.columns]
+        needed = ["open", "high", "low", "close"]
+        if not all(c in x.columns for c in needed):
+            return None
+        if "volume" not in x.columns:
+            x["volume"] = 0.0
+        x = x[["open", "high", "low", "close", "volume"]].apply(pd.to_numeric, errors="coerce")
+        x = x.dropna(subset=needed)
+        x = x[~x.index.duplicated(keep="last")].sort_index()
+        return x if len(x) >= 30 else None
+
+    def _yahoo(self, market, tf):
+        import yfinance as yf
+        cfg = {"D1": ("1d", "2y"), "H4": ("1h", "730d"), "H1": ("1h", "730d"), "M15": ("15m", "60d"), "M5": ("5m", "60d")}[tf]
+        raw = yf.download(market["yahoo"], period=cfg[1], interval=cfg[0], auto_adjust=False, progress=False, threads=False)
+        if raw is None or raw.empty:
+            return None
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        raw = raw.rename(columns={c: str(c).lower() for c in raw.columns})
+        out = self._normalize(raw)
+        if out is not None and tf == "H4":
+            out = out.resample("4h").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna()
+        return out
+
+    def _binance(self, market, tf):
+        import ccxt
+        exchange = ccxt.binance({"enableRateLimit": True})
+        symbol = market.get("binance")
+        if not symbol:
+            return None
+        timeframe = {"D1":"1d","H4":"4h","H1":"1h","M15":"15m","M5":"5m"}[tf]
+        rows = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=500)
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=["timestamp","open","high","low","close","volume"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+        return self._normalize(df.set_index("timestamp"))
+
+    def _twelvedata(self, market, tf):
+        key = os.getenv("TWELVEDATA_API_KEY", "").strip()
+        if not key:
+            return None
+        interval = {"D1":"1day","H4":"4h","H1":"1h","M15":"15min","M5":"5min"}[tf]
+        url = "https://api.twelvedata.com/time_series"
+        r = requests.get(url, params={"symbol":market["td"],"interval":interval,"outputsize":500,"apikey":key}, timeout=18)
+        r.raise_for_status()
+        payload = r.json()
+        if "values" not in payload:
+            raise RuntimeError(payload.get("message", payload.get("status", "Twelve Data returned no values")))
+        df = pd.DataFrame(payload["values"])
+        df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
+        for c in ["open","high","low","close","volume"]:
+            if c not in df: df[c] = 0
+        df = df.set_index("datetime").sort_index()
+        return self._normalize(df)
+
+    def fetch(self, symbol, market, tf):
+        providers = []
+        if market["class"] == "Crypto":
+            providers = [("Binance", self._binance), ("Yahoo Finance", self._yahoo), ("Twelve Data", self._twelvedata)]
+        else:
+            providers = [("Yahoo Finance", self._yahoo), ("Twelve Data", self._twelvedata)]
+        errors = []
+        for name, fn in providers:
+            try:
+                df = fn(market, tf)
+                if df is not None and len(df) >= 30:
+                    self.last_sources[f"{symbol}_{tf}"] = name
+                    return df, {"source": name, "rows": len(df), "last_time": str(df.index[-1]), "error": None}
+                errors.append(f"{name}: insufficient/no data")
+            except Exception as exc:
+                errors.append(f"{name}: {str(exc)[:180]}")
+        return None, {"source": "Unavailable", "rows": 0, "last_time": "N/A", "error": " | ".join(errors)}
+
+    def check_connections(self, symbol):
+        import yfinance as yf
+        result = {}
+        try:
+            mkt = None
+            mkt = MARKETS[symbol]
+            raw = yf.download(mkt["yahoo"], period="5d", interval="1d", progress=False, threads=False)
+            result["Yahoo Finance"] = {"ok": raw is not None and not raw.empty, "message": "Market data reachable" if raw is not None and not raw.empty else "No data returned"}
+        except Exception as e:
+            result["Yahoo Finance"] = {"ok": False, "message": str(e)[:160]}
+        td = os.getenv("TWELVEDATA_API_KEY", "").strip()
+        result["Twelve Data"] = {"ok": bool(td), "message": "API key configured; live request is tested during analysis" if td else "API key not configured"}
+        if mkt["class"] == "Crypto":
+            try:
+                import ccxt
+                ex = ccxt.binance({"enableRateLimit": True})
+                ex.fetch_time()
+                result["Binance / ccxt"] = {"ok": True, "message": "Exchange endpoint reachable"}
+            except Exception as e:
+                result["Binance / ccxt"] = {"ok": False, "message": str(e)[:160]}
+        return result
+
+
+
+# ===================== ANALYSIS ENGINE =====================
+
+from datetime import datetime, timezone
+import numpy as np
+import pandas as pd
+
+
+def _atr(df, period=14):
+    h, l, c = df.high, df.low, df.close
+    tr = pd.concat([h-l, (h-c.shift()).abs(), (l-c.shift()).abs()], axis=1).max(axis=1)
+    return tr.rolling(period).mean()
+
+def _swings(df, left=3, right=3):
+    highs, lows = [], []
+    h, l = df.high.values, df.low.values
+    for i in range(left, len(df)-right):
+        if h[i] == max(h[i-left:i+right+1]): highs.append((i, float(h[i])))
+        if l[i] == min(l[i-left:i+right+1]): lows.append((i, float(l[i])))
+    return highs, lows
+
+def _structure(df):
+    highs, lows = _swings(df)
+    if len(highs) < 2 or len(lows) < 2:
+        return "NEUTRAL", "INSUFFICIENT SWINGS", "Not enough confirmed swing points"
+    hh = highs[-1][1] > highs[-2][1]
+    hl = lows[-1][1] > lows[-2][1]
+    lh = highs[-1][1] < highs[-2][1]
+    ll = lows[-1][1] < lows[-2][1]
+    close = float(df.close.iloc[-1])
+    if hh and hl:
+        bias = "BULLISH"
+    elif lh and ll:
+        bias = "BEARISH"
+    else:
+        bias = "NEUTRAL"
+    broken = "NO RECENT BREAK"
+    if close > highs[-1][1]: broken = "BULLISH BOS"
+    elif close < lows[-1][1]: broken = "BEARISH BOS"
+    return bias, broken, f"Last swing high {highs[-1][1]:.5f} · low {lows[-1][1]:.5f}"
+
+def _liquidity(df):
+    highs, lows = _swings(df.tail(120))
+    current = float(df.close.iloc[-1])
+    prior_high = highs[-1][1] if highs else None
+    prior_low = lows[-1][1] if lows else None
+    last = df.iloc[-1]
+    sweep_buy = bool(prior_low and last.low < prior_low and last.close > prior_low)
+    sweep_sell = bool(prior_high and last.high > prior_high and last.close < prior_high)
+    return {"BSL": prior_high, "SSL": prior_low, "bullish_sweep": sweep_buy, "bearish_sweep": sweep_sell}
+
+def _fvg_ob(df):
+    fvg = None
+    ob = None
+    # Three-candle imbalance scan; most recent valid gap.
+    start = max(2, len(df)-80)
+    for i in range(start, len(df)):
+        a, c = df.iloc[i-2], df.iloc[i]
+        if c.low > a.high:
+            fvg = {"type":"BULLISH FVG","low":float(a.high),"high":float(c.low)}
+        elif c.high < a.low:
+            fvg = {"type":"BEARISH FVG","low":float(c.high),"high":float(a.low)}
+    # Last opposite candle before a large displacement candle.
+    atr = _atr(df).iloc[-1]
+    if pd.notna(atr) and atr > 0:
+        for i in range(len(df)-1, max(2, len(df)-35), -1):
+            prev, cur = df.iloc[i-1], df.iloc[i]
+            body = abs(cur.close-cur.open)
+            if body >= 1.25*atr:
+                if cur.close > cur.open and prev.close < prev.open:
+                    ob = {"type":"BULLISH OB","low":float(prev.low),"high":float(prev.high)}
+                    break
+                if cur.close < cur.open and prev.close > prev.open:
+                    ob = {"type":"BEARISH OB","low":float(prev.low),"high":float(prev.high)}
+                    break
+    return fvg, ob
+
+def _volume_profile(df, lookback=150):
+    x = df.tail(lookback).copy()
+    if x.empty or float(x.volume.fillna(0).sum()) <= 0:
+        return {"POC":None,"VAH":None,"VAL":None,"HVN":None}
+    typical = (x.high+x.low+x.close)/3
+    bins = min( forty := 40, max(12, int(np.sqrt(len(x))*4)))
+    edges = np.linspace(float(x.low.min()), float(x.high.max()), bins+1)
+    vol, _ = np.histogram(typical, bins=edges, weights=x.volume.fillna(0))
+    centers = (edges[:-1]+edges[1:])/2
+    if vol.sum() <= 0: return {"POC":None,"VAH":None,"VAL":None,"HVN":None}
+    idx = int(np.argmax(vol))
+    # 70% value area, expanding from POC to adjacent largest node.
+    left = right = idx
+    target = vol.sum()*0.70
+    accumulated = vol[idx]
+    while accumulated < target and (left > 0 or right < len(vol)-1):
+        lv = vol[left-1] if left > 0 else -1
+        rv = vol[right+1] if right < len(vol)-1 else -1
+        if rv > lv and right < len(vol)-1:
+            right += 1; accumulated += vol[right]
+        elif left > 0:
+            left -= 1; accumulated += vol[left]
+        else: break
+    return {"POC":float(centers[idx]),"VAH":float(edges[right+1]),"VAL":float(edges[left]),"HVN":float(centers[idx])}
+
+def _session(market_class):
+    now = datetime.now(timezone.utc)
+    h = now.hour
+    if market_class == "Crypto":
+        return "24/7 CRYPTO"
+    if 7 <= h < 12: return "LONDON"
+    if 12 <= h < 16: return "LONDON + NEW YORK"
+    if 16 <= h < 21: return "NEW YORK"
+    if 0 <= h < 7: return "ASIA"
+    return "LOW-LIQUIDITY / TRANSITION"
+
+def analyze_market(symbol, market, hub, settings):
+    frames, metas, errors = {}, {}, []
+    for tf in TIMEFRAMES:
+        df, meta = hub.fetch(symbol, market, tf)
+        metas[tf] = meta
+        if df is not None and len(df) >= 30:
+            frames[tf] = df
+        else:
+            errors.append(f"{tf} unavailable: {meta.get('error','No data')}")
+    tf_info = {}
+    for tf in ["D1","H4","H1","M15","M5"]:
+        if tf in frames:
+            b, s, d = _structure(frames[tf])
+            tf_info[tf] = {"bias":b,"structure":s,"detail":d}
+        else:
+            tf_info[tf] = {"bias":"UNAVAILABLE","structure":"NO DATA","detail":"Provider returned insufficient candles"}
+    checklist = []
+    def add(name, passed, detail, warning=False):
+        checklist.append({"name":name,"passed":bool(passed),"detail":detail,"warning":warning})
+    required = ["D1","H4","H1","M15","M5"]
+    data_ok = all(t in frames for t in required)
+    add("Multi-timeframe data", data_ok, "All five timeframes loaded" if data_ok else "One or more required timeframes are missing")
+    if not data_ok:
+        return _empty_result(symbol, metas, errors, tf_info, checklist)
+
+    d1, h4, h1, m15, m5 = [frames[t] for t in required]
+    d1b, h4b, h1b = tf_info["D1"]["bias"], tf_info["H4"]["bias"], tf_info["H1"]["bias"]
+    directional = "BULLISH" if d1b == h4b == "BULLISH" else "BEARISH" if d1b == h4b == "BEARISH" else "MIXED"
+    add("HTF alignment", directional != "MIXED", f"D1={d1b}; H4={h4b}; H1={h1b}")
+    price = float(m5.close.iloc[-1])
+    h4_liq = _liquidity(h4)
+    m15_liq = _liquidity(m15)
+    sweep_bull = m15_liq["bullish_sweep"] or _liquidity(m5)["bullish_sweep"]
+    sweep_bear = m15_liq["bearish_sweep"] or _liquidity(m5)["bearish_sweep"]
+    add("Liquidity sweep", sweep_bull or sweep_bear, "Bullish sweep detected" if sweep_bull else "Bearish sweep detected" if sweep_bear else "No confirmed sweep on M15/M5")
+    fvg, ob = _fvg_ob(h1)
+    add("Institutional POI", bool(fvg or ob), f"FVG: {fvg['type'] if fvg else 'N/A'}; OB: {ob['type'] if ob else 'N/A'}")
+    vp = _volume_profile(h1, settings.get("vp_lookback",150))
+    vp_ok = vp["POC"] is not None
+    add("Volume Profile", vp_ok, f"POC={vp['POC']:.5f}; VAH={vp['VAH']:.5f}; VAL={vp['VAL']:.5f}" if vp_ok else "Volume unavailable; VP cannot be calculated", warning=True)
+
+    # Dealing range based on last 80 H4 candles.
+    dr = h4.tail(80)
+    range_high, range_low = float(dr.high.max()), float(dr.low.min())
+    midpoint = (range_high+range_low)/2
+    zone = "PREMIUM" if price > midpoint else "DISCOUNT"
+    add("Premium / Discount", (zone=="DISCOUNT" and directional=="BULLISH") or (zone=="PREMIUM" and directional=="BEARISH"), f"Price is in {zone}; 50% of recent H4 dealing range")
+    session = _session(market["class"])
+    session_ok = not settings.get("session_filter") or market["class"]=="Crypto" or session in ["LONDON","LONDON + NEW YORK","NEW YORK"]
+    add("Trading session", session_ok, f"Current session: {session}", warning=not session_ok)
+
+    # MSS proxy: close breaks recent local structure after a sweep.
+    def mss(df, side):
+        window = df.tail(18).iloc[:-1]
+        last = df.iloc[-1]
+        if side=="BUY": return bool(len(window) and last.close > window.high.max() and last.close > last.open)
+        return bool(len(window) and last.close < window.low.min() and last.close < last.open)
+    bull_mss = mss(m5,"BUY") or mss(m15,"BUY")
+    bear_mss = mss(m5,"SELL") or mss(m15,"SELL")
+    add("MSS / CHoCH", bull_mss or bear_mss, "Bullish structure shift" if bull_mss else "Bearish structure shift" if bear_mss else "No valid displacement break")
+    # Candle confirmation: engulfing or strong rejection wick/body ratio.
+    prev, cur = m5.iloc[-2], m5.iloc[-1]
+    bull_engulf = cur.close>cur.open and prev.close<prev.open and cur.close>=prev.open and cur.open<=prev.close
+    bear_engulf = cur.close<cur.open and prev.close>prev.open and cur.close<=prev.open and cur.open>=prev.close
+    add("M5 candle confirmation", bull_engulf or bear_engulf, "Bullish engulfing" if bull_engulf else "Bearish engulfing" if bear_engulf else "No qualifying engulfing candle")
+
+    side = None
+    if directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and bull_engulf:
+        side="BUY"
+    elif directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf:
+        side="SELL"
+    # Stops beyond latest local extreme plus ATR safety buffer.
+    atr_series = _atr(m5, settings.get("atr_period",14))
+    atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else None
+    entry, sl, tp1, tp2, rr = price, None, None, None, None
+    if side and atr and atr>0:
+        recent = m5.tail(24)
+        buffer = atr*0.20
+        sl = float(recent.low.min()-buffer) if side=="BUY" else float(recent.high.max()+buffer)
+        risk = abs(entry-sl)
+        if risk > 0:
+            tp1 = entry + risk*(1 if side=="BUY" else -1)
+            # Liquidity target is preferred only if it extends beyond 2R; otherwise use 2R mechanical target.
+            liquidity_target = h4_liq["BSL"] if side=="BUY" else h4_liq["SSL"]
+            mechanical = entry + risk*settings.get("min_rr",2.0)*(1 if side=="BUY" else -1)
+            if liquidity_target and ((liquidity_target-entry)* (1 if side=="BUY" else -1)) >= risk*settings.get("min_rr",2.0):
+                tp2 = float(liquidity_target)
+            else:
+                tp2 = float(mechanical)
+            rr = abs(tp2-entry)/risk
+    add("ATR / stop integrity", atr is not None and atr>0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
+    add("Risk / reward", rr is not None and rr >= settings.get("min_rr",2.0), f"Projected R:R = 1:{rr:.2f}" if rr else "No executable setup")
+    # Fundamental and news are deliberately reported unavailable unless a real provider is configured.
+    add("Economic news filter", False, "No economic-calendar API configured; manually verify high-impact news", warning=True)
+    add("Fundamental context", False, "Live rates/bonds/news feed not configured; no fundamental confirmation claimed", warning=True)
+
+    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and rr is not None and rr >= settings.get("min_rr",2.0) and session_ok
+    status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
+    reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
+    if side is None: side = "WAIT"
+    risk_amount = settings.get("account_balance",0)*settings.get("risk_pct",1)/100
+    risk_distance = abs(entry-sl) if sl is not None else None
+    # Position size in units for linear quote-USD instruments; broker contract sizing differs.
+    units = risk_amount/risk_distance if risk_distance and risk_distance>0 else None
+    chart = m15.tail(120)
+    source_names = sorted(set(m.get("source","") for m in metas.values() if m.get("source") not in ["","Unavailable"]))
+    return {
+        "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
+        "sl":sl,"tp1":tp1,"tp2":tp2,"rr":rr,"atr":atr,"risk_amount":risk_amount,"position_units_est":units,
+        "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"data_meta":metas,
+        "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,
+        "warnings":errors + (["Economic calendar not connected: check high-impact events manually."] if True else []),
+        "partial_pct":settings.get("partial_pct",50)
+    }
+
+def _empty_result(symbol, metas, errors, tf_info, checklist):
+    return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
+            "entry":None,"sl":None,"tp1":None,"tp2":None,"rr":None,"atr":None,"risk_amount":None,"position_units_est":None,
+            "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
+            "checklist":checklist,"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
+
+
+
+# ===================== USER INTERFACE HELPERS =====================
+
+import streamlit as st
+import plotly.graph_objects as go
+
+def apply_theme():
+    st.markdown("""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Orbitron:wght@500;600;700;800&display=swap');
+    .stApp {background:#07090d;color:#e8e8e8;}
+    [data-testid="stSidebar"] {background:#0c1017;border-right:1px solid #292318;}
+    .bp-header {padding:18px 22px;border:1px solid #4b3c1e;border-radius:14px;background:linear-gradient(110deg,#10131a,#17140d);margin-bottom:22px;}
+    .bp-brand {font-family:Orbitron,sans-serif;font-weight:800;font-size:30px;letter-spacing:2px;color:#d6b45b;text-shadow:0 0 18px #8c6b2d66;}
+    .bp-subtitle,.bp-muted {font-size:11px;letter-spacing:1.5px;color:#9b927f;margin-top:5px;}
+    .bp-card {background:#10141c;border:1px solid #302b20;border-radius:12px;padding:15px;min-height:125px;}
+    .bp-step {font-family:Orbitron;color:#d5b45b;font-size:22px;}
+    .bp-card h4 {color:#e4c36e;margin:6px 0;}
+    .bp-card span,.bp-card small {color:#aaa;line-height:1.5;}
+    .bp-footer {text-align:center;color:#77705f;font-size:10px;letter-spacing:2px;padding:15px;}
+    div[data-testid="stMetric"] {background:#10141c;border:1px solid #302b20;padding:10px;border-radius:10px;}
+    div.stButton>button[kind="primary"] {background:#b18b3d;color:#08090b;border:0;font-weight:800;}
+    h1,h2,h3 {letter-spacing:.3px;}
+    </style>
+    """, unsafe_allow_html=True)
+
+def render_signal(r):
+    color = "#4bc58a" if r["status"]=="CONFIRMED SETUP" else "#d9a441"
+    st.markdown(f"""
+    <div style="background:#10141c;border:1px solid {color};border-radius:14px;padding:18px;margin:10px 0;">
+      <div style="color:#aaa;font-size:11px;letter-spacing:2px;">TRADE DECISION · {r['symbol']}</div>
+      <div style="font-family:Orbitron;color:{color};font-size:25px;font-weight:700;margin:8px 0;">{r['status']} · {r['side']}</div>
+      <div style="color:#c9c9c9;">{r['reason']}</div>
+    </div>""", unsafe_allow_html=True)
+    a,b,c,d = st.columns(4)
+    for col, label, key in [(a,"ENTRY","entry"),(b,"STOP LOSS","sl"),(c,"TP1","tp1"),(d,"TP2","tp2")]:
+        val = r.get(key)
+        col.metric(label, f"{val:.5f}" if isinstance(val,(int,float)) else "—")
+    x,y,z = st.columns(3)
+    x.metric("RISK : REWARD", f"1:{r['rr']:.2f}" if r.get("rr") else "—")
+    y.metric("RISK BUDGET", f"${r['risk_amount']:.2f}" if r.get("risk_amount") is not None else "—")
+    z.metric("SESSION", r.get("session","N/A"))
+
+def render_stage(stage):
+    passed = stage["passed"]
+    color = "#4bc58a" if passed else "#d9a441" if stage.get("warning") else "#e05d5d"
+    st.markdown(f"""<div class="bp-card" style="border-color:{color};">
+      <div style="font-size:11px;color:#aaa;letter-spacing:1px;">{stage['name']}</div>
+      <div style="font-size:18px;color:{color};font-weight:700;margin:8px 0;">{'PASS' if passed else 'CHECK' if stage.get('warning') else 'FAIL'}</div>
+      <small>{stage['detail']}</small></div>""", unsafe_allow_html=True)
+
+def render_market_chart(df):
+    if df is None or df.empty:
+        st.info("Chart unavailable: insufficient data.")
+        return
+    fig = go.Figure(data=[go.Candlestick(x=df.index, open=df.open, high=df.high, low=df.low, close=df.close, name="Price")])
+    fig.update_layout(template="plotly_dark", height=460, margin=dict(l=10,r=10,t=20,b=10),
+                      paper_bgcolor="#10141c",plot_bgcolor="#10141c",xaxis_rangeslider_visible=False)
+    st.plotly_chart(fig, use_container_width=True)
+
+
+
+# ===================== MAIN STREAMLIT APPLICATION =====================
+
 import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -8,10 +473,6 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-from bp.config import MARKETS, DEFAULT_SETTINGS, TIMEFRAMES
-from bp.data import MarketDataHub
-from bp.analysis import analyze_market
-from bp.ui import apply_theme, render_signal, render_stage, render_market_chart
 
 load_dotenv()
 st.set_page_config(page_title="BLACK PYRAMID", page_icon="▲", layout="wide", initial_sidebar_state="expanded")
