@@ -39,8 +39,7 @@ TIMEFRAMES = {
     "M5": {"interval": "5m", "period": "60d"},
 }
 DEFAULT_SETTINGS = {
-    "min_rr": 2.0, "risk_pct": 1.0, "account_balance": 10000.0,
-    "session_filter": True, "news_buffer": 15, "partial_pct": 50,
+    "session_filter": True, "partial_pct": 50,
     "swing_lookback": 80, "atr_period": 14, "vp_lookback": 150,
 }
 
@@ -378,36 +377,24 @@ def analyze_market(symbol, market, hub, settings):
     # Stops beyond latest local extreme plus ATR safety buffer.
     atr_series = _atr(m5, settings.get("atr_period",14))
     atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else None
-    entry, sl, tp1, tp2, rr = price, None, None, None, None
+    entry, sl, tp1, tp2 = price, None, None, None
     if side and atr and atr>0:
         recent = m5.tail(24)
         buffer = atr*0.20
         sl = float(recent.low.min()-buffer) if side=="BUY" else float(recent.high.max()+buffer)
-        risk = abs(entry-sl)
-        if risk > 0:
-            tp1 = entry + risk*(1 if side=="BUY" else -1)
-            # Liquidity target is preferred only if it extends beyond 2R; otherwise use 2R mechanical target.
-            liquidity_target = h4_liq["BSL"] if side=="BUY" else h4_liq["SSL"]
-            mechanical = entry + risk*settings.get("min_rr",2.0)*(1 if side=="BUY" else -1)
-            if liquidity_target and ((liquidity_target-entry)* (1 if side=="BUY" else -1)) >= risk*settings.get("min_rr",2.0):
-                tp2 = float(liquidity_target)
-            else:
-                tp2 = float(mechanical)
-            rr = abs(tp2-entry)/risk
+        # Targets are taken directly from market structure and liquidity.
+        liquidity_target = h4_liq["BSL"] if side=="BUY" else h4_liq["SSL"]
+        direction_sign = 1 if side=="BUY" else -1
+        if liquidity_target is not None and (float(liquidity_target)-entry)*direction_sign > 0:
+            tp2 = float(liquidity_target)
+            tp1 = entry + (tp2-entry)*0.5
     add("ATR / stop integrity", atr is not None and atr>0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
-    add("Risk / reward", rr is not None and rr >= settings.get("min_rr",2.0), f"Projected R:R = 1:{rr:.2f}" if rr else "No executable setup")
-    # Fundamental and news are deliberately reported unavailable unless a real provider is configured.
-    add("Economic news filter", False, "No economic-calendar API configured; manually verify high-impact news", warning=True)
-    add("Fundamental context", False, "Live rates/bonds/news feed not configured; no fundamental confirmation claimed", warning=True)
+    add("Liquidity target", tp2 is not None, "Structural liquidity target identified" if tp2 is not None else "No valid external liquidity target identified")
 
-    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and rr is not None and rr >= settings.get("min_rr",2.0) and session_ok and not reversal_watch
+    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and sl is not None and tp2 is not None and session_ok and not reversal_watch
     status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
     reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
     if side is None: side = "WAIT"
-    risk_amount = settings.get("account_balance",0)*settings.get("risk_pct",1)/100
-    risk_distance = abs(entry-sl) if sl is not None else None
-    # Position size in units for linear quote-USD instruments; broker contract sizing differs.
-    units = risk_amount/risk_distance if risk_distance and risk_distance>0 else None
     chart = m15.tail(120)
     source_names = sorted(set(m.get("source","") for m in metas.values() if m.get("source") not in ["","Unavailable"]))
     # Stage health is graded independently: warnings/soft conflicts do not erase successful checks.
@@ -423,21 +410,21 @@ def analyze_market(symbol, market, hub, settings):
         stage("CONTEXT", [by_name[n] for n in ["Multi-timeframe data","HTF alignment","Trading session"]]),
         stage("NARRATIVE", [by_name[n] for n in ["Liquidity sweep","Institutional POI","Volume Profile","Premium / Discount","Volume Profile location"]]),
         stage("EXECUTION", [by_name[n] for n in ["MSS / CHoCH","M5 candle confirmation","LTF reversal / continuation"]]),
-        stage("MANAGEMENT", [by_name[n] for n in ["ATR / stop integrity","Risk / reward"]]),
+        stage("TRADE PLAN", [by_name[n] for n in ["ATR / stop integrity","Liquidity target"]]),
     ]
     return {
         "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
-        "sl":sl,"tp1":tp1,"tp2":tp2,"rr":rr,"atr":atr,"risk_amount":risk_amount,"position_units_est":units,
+        "sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,
-        "warnings":errors + (["Economic calendar not connected: check high-impact events manually."] if True else []),
+        "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
 
 def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
-            "entry":None,"sl":None,"tp1":None,"tp2":None,"rr":None,"atr":None,"risk_amount":None,"position_units_est":None,
+            "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
@@ -481,10 +468,9 @@ def render_signal(r):
     for col, label, key in [(a,"ENTRY","entry"),(b,"STOP LOSS","sl"),(c,"TP1","tp1"),(d,"TP2","tp2")]:
         val = r.get(key)
         col.metric(label, f"{val:.5f}" if isinstance(val,(int,float)) else "—")
-    x,y,z = st.columns(3)
-    x.metric("RISK : REWARD", f"1:{r['rr']:.2f}" if r.get("rr") else "—")
-    y.metric("RISK BUDGET", f"${r['risk_amount']:.2f}" if r.get("risk_amount") is not None else "—")
-    z.metric("SESSION", r.get("session","N/A"))
+    x,y = st.columns(2)
+    x.metric("SESSION", r.get("session","N/A"))
+    y.metric("SETUP", "STRUCTURE + LIQUIDITY")
 
 def render_stage(stage):
     passed = stage["passed"]
@@ -532,7 +518,7 @@ if "data_hub" not in st.session_state:
 st.markdown("""
 <div class="bp-header">
   <div class="bp-brand">▲ BLACK PYRAMID</div>
-  <div class="bp-subtitle">INSTITUTIONAL MARKET INTELLIGENCE · SMC · VOLUME PROFILE · FUNDAMENTAL CONTEXT</div>
+  <div class="bp-subtitle">INSTITUTIONAL MARKET INTELLIGENCE · SMC · VOLUME PROFILE · PRICE ACTION · INSTITUTIONAL FLOW</div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -544,11 +530,7 @@ with st.sidebar:
     st.caption(MARKETS[symbol]["description"])
     st.divider()
     st.markdown("### EXECUTION SETTINGS")
-    st.session_state.settings["min_rr"] = st.number_input("Minimum R:R", min_value=1.0, max_value=5.0, value=float(st.session_state.settings["min_rr"]), step=0.25)
-    st.session_state.settings["risk_pct"] = st.number_input("Risk per trade (%)", min_value=0.1, max_value=2.0, value=float(st.session_state.settings["risk_pct"]), step=0.1)
-    st.session_state.settings["account_balance"] = st.number_input("Account balance (USD)", min_value=0.0, value=float(st.session_state.settings["account_balance"]), step=100.0)
     st.session_state.settings["session_filter"] = st.toggle("Session filter (Forex/Gold)", value=st.session_state.settings["session_filter"])
-    st.session_state.settings["news_buffer"] = st.number_input("News blackout buffer (minutes)", min_value=0, max_value=120, value=int(st.session_state.settings["news_buffer"]), step=5)
     st.session_state.settings["partial_pct"] = st.slider("TP1 partial close (%)", 10, 90, int(st.session_state.settings["partial_pct"]), 5)
     st.divider()
     run = st.button("▶ RUN FULL ANALYSIS", type="primary", use_container_width=True)
@@ -585,10 +567,10 @@ if result is None:
     st.markdown("#### ANALYSIS WORKFLOW")
     cols = st.columns(4)
     for col, (n, title, desc) in zip(cols, [
-        ("01", "CONTEXT", "D1/H4 bias · sessions · news status · liquidity draw"),
+        ("01", "CONTEXT", "D1/H4 bias · sessions · liquidity draw"),
         ("02", "NARRATIVE", "Premium/Discount · sweeps · OB/FVG · Volume Profile"),
         ("03", "EXECUTION", "H1 scenario · M15 setup · M5 confirmation"),
-        ("04", "MANAGEMENT", "Entry · invalidation SL · TP1/TP2 · partials · BE"),
+        ("04", "TRADE PLAN", "Entry · structural invalidation · liquidity targets"),
     ]):
         with col:
             st.markdown(f'<div class="bp-card"><div class="bp-step">{n}</div><h4>{title}</h4><span>{desc}</span></div>', unsafe_allow_html=True)
