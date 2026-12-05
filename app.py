@@ -423,21 +423,48 @@ def analyze_market(symbol, market, hub, settings):
         and atr_probe_value and bull_distance is not None
         and price > bull_break_level and bull_distance <= atr_probe_value * max_chase_atr
     )
-    classic_buy = directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and bull_engulf
-    classic_sell = directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf
+
+    # Multi-setup engine: each setup has its own evidence path; a sweep is not
+    # mandatory for trend continuation, pullback, or breakout opportunities.
+    m15_bull_break, m15_bull_level = recent_break(m15, "BUY", bars=3, window=12)
+    m15_bear_break, m15_bear_level = recent_break(m15, "SELL", bars=3, window=12)
+    bull_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BULLISH")), None)
+    bear_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BEARISH")), None)
+    in_bull_poi = bool(bull_pullback_zone and bull_pullback_zone["low"] <= price <= bull_pullback_zone["high"])
+    in_bear_poi = bool(bear_pullback_zone and bear_pullback_zone["low"] <= price <= bear_pullback_zone["high"])
+    bull_pullback = bool(directional == "BULLISH" and in_bull_poi and signal_candle.close > signal_candle.open and close_near_high)
+    bear_pullback = bool(directional == "BEARISH" and in_bear_poi and signal_candle.close < signal_candle.open and close_near_low)
+
+    classic_buy = directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and (bull_engulf or bullish_displacement)
+    classic_sell = directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and (bear_engulf or bearish_displacement)
     side = None
     setup_type = "NONE"
-    if classic_buy or bull_continuation:
-        side, setup_type = "BUY", "SWEEP REVERSAL" if classic_buy else "EARLY BOS CONTINUATION"
-    elif classic_sell or bear_continuation:
-        side, setup_type = "SELL", "SWEEP REVERSAL" if classic_sell else "EARLY BOS CONTINUATION"
+    setup_candidates = []
+    if classic_buy: setup_candidates.append(("BUY", "SWEEP REVERSAL", 5))
+    if classic_sell: setup_candidates.append(("SELL", "SWEEP REVERSAL", 5))
+    if bull_continuation: setup_candidates.append(("BUY", "TREND CONTINUATION · M5 BOS", 4))
+    if bear_continuation: setup_candidates.append(("SELL", "TREND CONTINUATION · M5 BOS", 4))
+    if bull_pullback: setup_candidates.append(("BUY", "PULLBACK · BULLISH POI RETEST", 4))
+    if bear_pullback: setup_candidates.append(("SELL", "PULLBACK · BEARISH POI RETEST", 4))
+    if not setup_candidates and directional == "BEARISH" and m15_bear_break and bearish_displacement and atr_probe_value and price < m15_bear_level and abs(price-m15_bear_level) <= atr_probe_value * max_chase_atr:
+        setup_candidates.append(("SELL", "TREND CONTINUATION · M15 BOS", 3))
+    if not setup_candidates and directional == "BULLISH" and m15_bull_break and bullish_displacement and atr_probe_value and price > m15_bull_level and abs(price-m15_bull_level) <= atr_probe_value * max_chase_atr:
+        setup_candidates.append(("BUY", "TREND CONTINUATION · M15 BOS", 3))
+    if setup_candidates:
+        side, setup_type, _ = sorted(setup_candidates, key=lambda x: x[2], reverse=True)[0]
     # Lower-timeframe opposition is treated as a reversal watch, never an automatic countertrend entry.
     ltf_biases = [tf_info["M15"]["bias"], tf_info["M5"]["bias"]]
     reversal_watch = directional in ("BULLISH", "BEARISH") and any(b not in (directional, "NEUTRAL") for b in ltf_biases)
     # A confirmed recent BOS continuation is allowed to resolve a lagging LTF bias conflict.
     ltf_conflict_resolved = (side == "SELL" and bear_continuation) or (side == "BUY" and bull_continuation)
     reversal_watch = reversal_watch and not ltf_conflict_resolved
-    add("LTF reversal / continuation", not reversal_watch, f"{setup_type}: recent closed-candle BOS + displacement" if ltf_conflict_resolved else "M15/M5 agree with H4/H1 narrative" if not reversal_watch else f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; wait for confirmed shift")
+    ltf_aligned = all(b == directional for b in ltf_biases) if directional in ("BULLISH", "BEARISH") else False
+    ltf_neutral = any(b == "NEUTRAL" for b in ltf_biases)
+    ltf_detail = (f"{setup_type}: closed-candle structure + displacement" if ltf_conflict_resolved
+                  else f"M15/M5 align with {directional}" if ltf_aligned
+                  else f"Partial alignment: M15={ltf_biases[0]}, M5={ltf_biases[1]}" if ltf_neutral and not reversal_watch
+                  else f"Countertrend conflict: M15={ltf_biases[0]}, M5={ltf_biases[1]}")
+    add("LTF reversal / continuation", not reversal_watch and (ltf_aligned or ltf_conflict_resolved), ltf_detail, warning=(ltf_neutral and not reversal_watch and not ltf_conflict_resolved))
     vp_location = "UNAVAILABLE"
     if vp_ok:
         vp_location = "ABOVE VAH" if price > vp["VAH"] else "BELOW VAL" if price < vp["VAL"] else "INSIDE VALUE AREA"
@@ -459,7 +486,7 @@ def analyze_market(symbol, market, hub, settings):
     add("ATR / stop integrity", atr is not None and atr>0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
     add("Liquidity target", tp2 is not None, "Structural liquidity target identified" if tp2 is not None else "No valid external liquidity target identified")
 
-    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and sl is not None and tp2 is not None and session_ok and not reversal_watch
+    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and sl is not None and tp2 is not None and session_ok and not reversal_watch and (ltf_aligned or ltf_conflict_resolved)
     status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
     reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
 
@@ -473,11 +500,11 @@ def analyze_market(symbol, market, hub, settings):
 
     pending_order = None
     pending_side = "BUY" if directional == "BULLISH" else "SELL" if directional == "BEARISH" else None
-    pending_break = recent_bull_break if pending_side == "BUY" else recent_bear_break if pending_side == "SELL" else False
+    pending_break = (recent_bull_break or m15_bull_break) if pending_side == "BUY" else (recent_bear_break or m15_bear_break) if pending_side == "SELL" else False
     pending_displacement = bullish_displacement if pending_side == "BUY" else bearish_displacement if pending_side == "SELL" else False
     if (market_order is None and pending_side and pending_break and pending_displacement
             and atr_probe_value and atr_probe_value > 0 and session_ok and not reversal_watch):
-        # Stop entry is placed beyond the last fully closed M5 candle, never at market.
+        # Conditional trigger beyond the last closed M5 candle; never an auto-executed order.
         trigger_buffer = max(atr_probe_value * 0.05, float(market.get("pip", 0.0001)) * 2)
         trigger = float(signal_candle.high + trigger_buffer) if pending_side == "BUY" else float(signal_candle.low - trigger_buffer)
         pending_sl = float(m5.tail(24).low.min() - atr_probe_value * 0.20) if pending_side == "BUY" else float(m5.tail(24).high.max() + atr_probe_value * 0.20)
@@ -516,7 +543,7 @@ def analyze_market(symbol, market, hub, settings):
         "market_order":market_order,"pending_order":pending_order,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,
+        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,"setup_candidates":[{"side":x[0],"setup":x[1],"priority":x[2]} for x in setup_candidates],
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
@@ -675,13 +702,21 @@ if scan:
             scan_result = analyze_market(
                 scan_symbol, MARKETS[scan_symbol], hub, st.session_state.settings
             )
-            # Only publish executable, fully confirmed BUY/SELL setups.
-            if (
-                scan_result.get("status") == "CONFIRMED SETUP"
-                and scan_result.get("side") in ("BUY", "SELL")
-                and all(scan_result.get(k) is not None for k in ("entry", "sl", "tp1", "tp2"))
-            ):
-                qualified.append(scan_result)
+            # Show both fully confirmed market plans and valid conditional pending plans.
+            market_plan = scan_result.get("market_order")
+            pending_plan = scan_result.get("pending_order")
+            if market_plan and market_plan.get("side") in ("BUY", "SELL"):
+                item = dict(scan_result)
+                item["scan_order"] = market_plan
+                item["order_kind"] = "MARKET"
+                item["side"] = market_plan["side"]
+                qualified.append(item)
+            elif pending_plan and pending_plan.get("side") in ("BUY", "SELL"):
+                item = dict(scan_result)
+                item["scan_order"] = pending_plan
+                item["order_kind"] = "PENDING STOP"
+                item["side"] = pending_plan["side"]
+                qualified.append(item)
         except Exception as exc:
             scan_errors.append(f"{scan_symbol}: {str(exc)[:160]}")
         progress.progress(index / len(scan_symbols), text=f"Scanned {index}/{len(scan_symbols)} markets")
@@ -700,22 +735,23 @@ if scan_state is not None:
     st.markdown("### QUALIFIED TRADING PAIRS")
     st.caption(
         f"Last scan: {scan_state['time']} · Markets scanned: {scan_state['scanned']} · "
-        f"Confirmed setups: {len(scan_state['results'])}"
+        f"Qualified orders: {len(scan_state['results'])}"
     )
     if scan_state["results"]:
+        scan_state["results"].sort(key=lambda x: (0 if x.get("order_kind") == "MARKET" else 1, -max([c.get("priority",0) for c in x.get("setup_candidates",[])] or [0])))
         for setup in scan_state["results"]:
             side_color = "#36c98f" if setup["side"] == "BUY" else "#ff6262"
             st.markdown(
                 f'''<div class="bp-card" style="border-left:4px solid {side_color};margin-bottom:10px;">
                 <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <strong style="font-size:18px;">{setup['symbol']}</strong>
-                <strong style="color:{side_color};">{setup['side']} · CONFIRMED SETUP</strong></div>
+                <strong style="color:{side_color};">{setup['side']} · {setup.get('order_kind','MARKET')}</strong></div>
                 <small style="display:block;margin-top:6px;color:#d6b45b;">{setup.get('setup_type','STRUCTURE + LIQUIDITY')}</small>
                 <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;">
-                <span>ENTRY <b>{setup['entry']:.5f}</b></span>
-                <span>SL <b>{setup['sl']:.5f}</b></span>
-                <span>TP1 <b>{setup['tp1']:.5f}</b></span>
-                <span>TP2 <b>{setup['tp2']:.5f}</b></span></div>
+                <span>{'TRIGGER' if setup.get('order_kind') == 'PENDING STOP' else 'ENTRY'} <b>{setup['scan_order']['entry']:.5f}</b></span>
+                <span>SL <b>{setup['scan_order']['sl']:.5f}</b></span>
+                <span>TP1 <b>{setup['scan_order']['tp1']:.5f}</b></span>
+                <span>TP2 <b>{setup['scan_order']['tp2']:.5f}</b></span></div>
                 <small>{setup.get('analysis_time','')} · {setup.get('source','')}</small></div>''',
                 unsafe_allow_html=True,
             )
