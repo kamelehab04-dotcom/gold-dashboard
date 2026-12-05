@@ -276,6 +276,31 @@ def _session(market_class):
     if 0 <= h < 7: return "ASIA"
     return "LOW-LIQUIDITY / TRANSITION"
 
+def _build_stages(checklist):
+    """Convert detailed SOP checks into the four summary cards used by the UI."""
+    groups = [
+        ("CONTEXT", ["Multi-timeframe data", "HTF alignment", "Trading session"]),
+        ("NARRATIVE", ["Liquidity sweep", "Institutional POI", "Volume Profile", "Premium / Discount"]),
+        ("EXECUTION", ["MSS / CHoCH", "M5 candle confirmation"]),
+        ("MANAGEMENT", ["ATR / stop integrity", "Risk / reward"]),
+    ]
+    by_name = {item.get("name"): item for item in checklist if isinstance(item, dict)}
+    stages = []
+    for name, check_names in groups:
+        items = [by_name[n] for n in check_names if n in by_name]
+        if not items:
+            stages.append({"name": name, "passed": False, "warning": True, "detail": "Checks not available"})
+            continue
+        passed = all(bool(item.get("passed")) for item in items)
+        warning = any(bool(item.get("warning")) for item in items if not item.get("passed"))
+        detail = " · ".join(
+            f"{item.get('name', 'Check')}: {item.get('detail', 'N/A')}"
+            for item in items
+        )
+        stages.append({"name": name, "passed": passed, "warning": warning, "detail": detail})
+    return stages
+
+
 def analyze_market(symbol, market, hub, settings):
     frames, metas, errors = {}, {}, []
     for tf in TIMEFRAMES:
@@ -385,7 +410,7 @@ def analyze_market(symbol, market, hub, settings):
     return {
         "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
         "sl":sl,"tp1":tp1,"tp2":tp2,"rr":rr,"atr":atr,"risk_amount":risk_amount,"position_units_est":units,
-        "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"data_meta":metas,
+        "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":_build_stages(checklist),"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,
         "warnings":errors + (["Economic calendar not connected: check high-impact events manually."] if True else []),
@@ -396,7 +421,7 @@ def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"rr":None,"atr":None,"risk_amount":None,"position_units_est":None,
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
-            "checklist":checklist,"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "checklist":checklist,"stages":_build_stages(checklist),"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
 
 
@@ -551,7 +576,7 @@ else:
     render_signal(result)
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
-    for col, stage in zip(stages, result["stages"]):
+    for col, stage in zip(stages, result.get("stages") or _build_stages(result.get("checklist", []))):
         with col:
             render_stage(stage)
     st.markdown("### MULTI-TIMEFRAME STRUCTURE")
