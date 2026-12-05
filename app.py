@@ -241,29 +241,47 @@ def _fvg_ob(df):
     return fvg, ob
 
 def _volume_profile(df, lookback=150):
+    """Approximate volume-at-price profile from candle typical prices and volume."""
     x = df.tail(lookback).copy()
-    if x.empty or float(x.volume.fillna(0).sum()) <= 0:
-        return {"POC":None,"VAH":None,"VAL":None,"HVN":None}
-    typical = (x.high+x.low+x.close)/3
-    bins = min( forty := 40, max(12, int(np.sqrt(len(x))*4)))
-    edges = np.linspace(float(x.low.min()), float(x.high.max()), bins+1)
-    vol, _ = np.histogram(typical, bins=edges, weights=x.volume.fillna(0))
-    centers = (edges[:-1]+edges[1:])/2
-    if vol.sum() <= 0: return {"POC":None,"VAH":None,"VAL":None,"HVN":None}
-    idx = int(np.argmax(vol))
-    # 70% value area, expanding from POC to adjacent largest node.
-    left = right = idx
-    target = vol.sum()*0.70
-    accumulated = vol[idx]
-    while accumulated < target and (left > 0 or right < len(vol)-1):
-        lv = vol[left-1] if left > 0 else -1
-        rv = vol[right+1] if right < len(vol)-1 else -1
-        if rv > lv and right < len(vol)-1:
-            right += 1; accumulated += vol[right]
+    empty = {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0}
+    if x.empty:
+        return empty
+    x["volume"] = pd.to_numeric(x.volume, errors="coerce").fillna(0).clip(lower=0)
+    x = x[(x.high >= x.low) & x.volume.gt(0)]
+    if x.empty or float(x.volume.sum()) <= 0:
+        return empty
+    typical = ((x.high + x.low + x.close) / 3).astype(float)
+    low, high = float(x.low.min()), float(x.high.max())
+    if not np.isfinite(low + high) or high <= low:
+        return empty
+    bins = min(60, max(20, int(np.sqrt(len(x)) * 4)))
+    edges = np.linspace(low, high, bins + 1)
+    vol, _ = np.histogram(typical, bins=edges, weights=x.volume)
+    centers = (edges[:-1] + edges[1:]) / 2
+    total = float(vol.sum())
+    if total <= 0:
+        return empty
+    poc_idx = int(np.argmax(vol))
+    left = right = poc_idx
+    target = total * 0.70
+    accumulated = float(vol[poc_idx])
+    while accumulated < target and (left > 0 or right < len(vol) - 1):
+        left_vol = float(vol[left - 1]) if left > 0 else -1.0
+        right_vol = float(vol[right + 1]) if right < len(vol) - 1 else -1.0
+        if right_vol >= left_vol and right < len(vol) - 1:
+            right += 1
+            accumulated += float(vol[right])
         elif left > 0:
-            left -= 1; accumulated += vol[left]
-        else: break
-    return {"POC":float(centers[idx]),"VAH":float(edges[right+1]),"VAL":float(edges[left]),"HVN":float(centers[idx])}
+            left -= 1
+            accumulated += float(vol[left])
+        else:
+            break
+    # HVN is the strongest secondary local volume node, not a duplicate POC label.
+    peaks = [i for i in range(1, len(vol)-1) if vol[i] >= vol[i-1] and vol[i] >= vol[i+1] and i != poc_idx]
+    hvn_idx = max(peaks, key=lambda i: vol[i]) if peaks else poc_idx
+    return {"POC":float(centers[poc_idx]), "VAH":float(edges[right+1]),
+            "VAL":float(edges[left]), "HVN":float(centers[hvn_idx]),
+            "coverage":float(accumulated/total)}
 
 def _session(market_class):
     now = datetime.now(timezone.utc)
@@ -275,31 +293,6 @@ def _session(market_class):
     if 16 <= h < 21: return "NEW YORK"
     if 0 <= h < 7: return "ASIA"
     return "LOW-LIQUIDITY / TRANSITION"
-
-def _build_stages(checklist):
-    """Convert detailed SOP checks into the four summary cards used by the UI."""
-    groups = [
-        ("CONTEXT", ["Multi-timeframe data", "HTF alignment", "Trading session"]),
-        ("NARRATIVE", ["Liquidity sweep", "Institutional POI", "Volume Profile", "Premium / Discount"]),
-        ("EXECUTION", ["MSS / CHoCH", "M5 candle confirmation"]),
-        ("MANAGEMENT", ["ATR / stop integrity", "Risk / reward"]),
-    ]
-    by_name = {item.get("name"): item for item in checklist if isinstance(item, dict)}
-    stages = []
-    for name, check_names in groups:
-        items = [by_name[n] for n in check_names if n in by_name]
-        if not items:
-            stages.append({"name": name, "passed": False, "warning": True, "detail": "Checks not available"})
-            continue
-        passed = all(bool(item.get("passed")) for item in items)
-        warning = any(bool(item.get("warning")) for item in items if not item.get("passed"))
-        detail = " · ".join(
-            f"{item.get('name', 'Check')}: {item.get('detail', 'N/A')}"
-            for item in items
-        )
-        stages.append({"name": name, "passed": passed, "warning": warning, "detail": detail})
-    return stages
-
 
 def analyze_market(symbol, market, hub, settings):
     frames, metas, errors = {}, {}, []
@@ -328,8 +321,10 @@ def analyze_market(symbol, market, hub, settings):
 
     d1, h4, h1, m15, m5 = [frames[t] for t in required]
     d1b, h4b, h1b = tf_info["D1"]["bias"], tf_info["H4"]["bias"], tf_info["H1"]["bias"]
-    directional = "BULLISH" if d1b == h4b == "BULLISH" else "BEARISH" if d1b == h4b == "BEARISH" else "MIXED"
-    add("HTF alignment", directional != "MIXED", f"D1={d1b}; H4={h4b}; H1={h1b}")
+    # H4/H1 define the active higher-timeframe narrative; D1 is contextual.
+    directional = "BULLISH" if h4b == h1b == "BULLISH" else "BEARISH" if h4b == h1b == "BEARISH" else "MIXED"
+    d1_conflict = d1b not in (directional, "NEUTRAL") if directional != "MIXED" else False
+    add("HTF alignment", directional != "MIXED", f"H4={h4b}; H1={h1b}; D1={d1b} (context only)", warning=(directional != "MIXED" and d1_conflict))
     price = float(m5.close.iloc[-1])
     h4_liq = _liquidity(h4)
     m15_liq = _liquidity(m15)
@@ -340,7 +335,7 @@ def analyze_market(symbol, market, hub, settings):
     add("Institutional POI", bool(fvg or ob), f"FVG: {fvg['type'] if fvg else 'N/A'}; OB: {ob['type'] if ob else 'N/A'}")
     vp = _volume_profile(h1, settings.get("vp_lookback",150))
     vp_ok = vp["POC"] is not None
-    add("Volume Profile", vp_ok, f"POC={vp['POC']:.5f}; VAH={vp['VAH']:.5f}; VAL={vp['VAL']:.5f}" if vp_ok else "Volume unavailable; VP cannot be calculated", warning=True)
+    add("Volume Profile", vp_ok, f"POC={vp['POC']:.5f}; VAH={vp['VAH']:.5f}; VAL={vp['VAL']:.5f}; value area={vp.get('coverage',0):.0%}" if vp_ok else "Volume unavailable; VP cannot be calculated", warning=True)
 
     # Dealing range based on last 80 H4 candles.
     dr = h4.tail(80)
@@ -372,6 +367,14 @@ def analyze_market(symbol, market, hub, settings):
         side="BUY"
     elif directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf:
         side="SELL"
+    # Lower-timeframe opposition is treated as a reversal watch, never an automatic countertrend entry.
+    ltf_biases = [tf_info["M15"]["bias"], tf_info["M5"]["bias"]]
+    reversal_watch = directional in ("BULLISH", "BEARISH") and any(b not in (directional, "NEUTRAL") for b in ltf_biases)
+    add("LTF reversal / continuation", not reversal_watch, "M15/M5 agree with H4/H1 narrative" if not reversal_watch else f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; wait for confirmed shift")
+    vp_location = "UNAVAILABLE"
+    if vp_ok:
+        vp_location = "ABOVE VAH" if price > vp["VAH"] else "BELOW VAL" if price < vp["VAL"] else "INSIDE VALUE AREA"
+    add("Volume Profile location", vp_ok, f"Current price is {vp_location}" if vp_ok else "No usable volume profile", warning=not vp_ok)
     # Stops beyond latest local extreme plus ATR safety buffer.
     atr_series = _atr(m5, settings.get("atr_period",14))
     atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else None
@@ -397,7 +400,7 @@ def analyze_market(symbol, market, hub, settings):
     add("Economic news filter", False, "No economic-calendar API configured; manually verify high-impact news", warning=True)
     add("Fundamental context", False, "Live rates/bonds/news feed not configured; no fundamental confirmation claimed", warning=True)
 
-    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and rr is not None and rr >= settings.get("min_rr",2.0) and session_ok
+    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and rr is not None and rr >= settings.get("min_rr",2.0) and session_ok and not reversal_watch
     status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
     reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
     if side is None: side = "WAIT"
@@ -407,10 +410,25 @@ def analyze_market(symbol, market, hub, settings):
     units = risk_amount/risk_distance if risk_distance and risk_distance>0 else None
     chart = m15.tail(120)
     source_names = sorted(set(m.get("source","") for m in metas.values() if m.get("source") not in ["","Unavailable"]))
+    # Stage health is graded independently: warnings/soft conflicts do not erase successful checks.
+    def stage(name, items):
+        passed_count = sum(bool(x["passed"]) for x in items)
+        warning_count = sum(bool(x.get("warning")) for x in items if not x["passed"])
+        total = len(items)
+        status = "PASS" if passed_count == total else "PARTIAL" if passed_count or warning_count else "FAIL"
+        return {"name":name,"passed":status == "PASS","status":status,
+                "detail":f"{passed_count}/{total} checks passed" + (f" · {warning_count} informational warning(s)" if warning_count else "")}
+    by_name = {x["name"]:x for x in checklist}
+    stages = [
+        stage("CONTEXT", [by_name[n] for n in ["Multi-timeframe data","HTF alignment","Trading session"]]),
+        stage("NARRATIVE", [by_name[n] for n in ["Liquidity sweep","Institutional POI","Volume Profile","Premium / Discount","Volume Profile location"]]),
+        stage("EXECUTION", [by_name[n] for n in ["MSS / CHoCH","M5 candle confirmation","LTF reversal / continuation"]]),
+        stage("MANAGEMENT", [by_name[n] for n in ["ATR / stop integrity","Risk / reward"]]),
+    ]
     return {
         "symbol":symbol,"status":status,"side":side,"reason":reason,"entry":entry if side!="WAIT" else None,
         "sl":sl,"tp1":tp1,"tp2":tp2,"rr":rr,"atr":atr,"risk_amount":risk_amount,"position_units_est":units,
-        "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":_build_stages(checklist),"data_meta":metas,
+        "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,
         "warnings":errors + (["Economic calendar not connected: check high-impact events manually."] if True else []),
@@ -421,7 +439,7 @@ def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"rr":None,"atr":None,"risk_amount":None,"position_units_est":None,
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
-            "checklist":checklist,"stages":_build_stages(checklist),"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
 
 
@@ -470,10 +488,11 @@ def render_signal(r):
 
 def render_stage(stage):
     passed = stage["passed"]
-    color = "#4bc58a" if passed else "#d9a441" if stage.get("warning") else "#e05d5d"
+    status = stage.get("status", "PASS" if passed else "CHECK" if stage.get("warning") else "FAIL")
+    color = "#4bc58a" if status == "PASS" else "#d9a441" if status == "PARTIAL" or stage.get("warning") else "#e05d5d"
     st.markdown(f"""<div class="bp-card" style="border-color:{color};">
       <div style="font-size:11px;color:#aaa;letter-spacing:1px;">{stage['name']}</div>
-      <div style="font-size:18px;color:{color};font-weight:700;margin:8px 0;">{'PASS' if passed else 'CHECK' if stage.get('warning') else 'FAIL'}</div>
+      <div style="font-size:18px;color:{color};font-weight:700;margin:8px 0;">{status}</div>
       <small>{stage['detail']}</small></div>""", unsafe_allow_html=True)
 
 def render_market_chart(df):
@@ -559,6 +578,8 @@ if run:
         st.session_state.last_analysis = result
 
 result = st.session_state.last_analysis
+if result is not None and result.get("symbol") != symbol:
+    result = None
 if result is None:
     st.info("Select a market and press **RUN FULL ANALYSIS** to start the institutional workflow.")
     st.markdown("#### ANALYSIS WORKFLOW")
@@ -576,7 +597,7 @@ else:
     render_signal(result)
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
-    for col, stage in zip(stages, result.get("stages") or _build_stages(result.get("checklist", []))):
+    for col, stage in zip(stages, result["stages"]):
         with col:
             render_stage(stage)
     st.markdown("### MULTI-TIMEFRAME STRUCTURE")
@@ -597,6 +618,7 @@ else:
             st.metric(key, f"{val:.5f}" if isinstance(val, (float, int)) else "Unavailable")
         st.markdown("</div>", unsafe_allow_html=True)
     st.markdown("### SOP CHECKLIST")
+    st.caption("PASS = all checks passed · PARTIAL = some checks passed or an informational dependency is unavailable · FAIL = mandatory checks are missing")
     for item in result.get("checklist", []):
         icon = "🟢" if item["passed"] else "🟠" if item.get("warning") else "🔴"
         st.write(f"{icon} **{item['name']}** — {item['detail']}")
