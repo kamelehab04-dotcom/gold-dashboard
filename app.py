@@ -991,10 +991,10 @@ def _run_continuous_market_scan(hub, settings, symbols=None):
     tracker = st.session_state.fast_trade_tracker
     history = st.session_state.opportunity_history
     errors, qualified, fast_count = [], [], 0
-    progress = st.progress(0, text="Continuous scan starting...")
-    status_line = st.empty()
+    # Keep the auto-refresh fragment's element tree stable. Transient
+    # st.empty()/st.progress() nodes repeatedly mounted and removed here,
+    # which can trigger React removeChild errors during fragment reruns.
     for index, scan_symbol in enumerate(symbols, start=1):
-        status_line.caption(f"Monitoring {scan_symbol} ({index}/{len(symbols)})")
         try:
             scan_result = analyze_market(scan_symbol, MARKETS[scan_symbol], hub, settings)
             _update_fast_tracker(scan_result, tracker, history)
@@ -1014,8 +1014,6 @@ def _run_continuous_market_scan(hub, settings, symbols=None):
                 qualified.append(item)
         except Exception as exc:
             errors.append(f"{scan_symbol}: {str(exc)[:160]}")
-        progress.progress(index / max(1, len(symbols)), text=f"Scanned {index}/{len(symbols)} markets")
-    progress.empty(); status_line.empty()
     scan_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     st.session_state.qualified_trade_scan = {
         "results": qualified, "errors": errors, "scanned": len(symbols), "time": scan_time
@@ -1316,4 +1314,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.6.0 · CONTINUOUS SCANNER · OPPORTUNITY TRACKER</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.6.1 · CONTINUOUS SCANNER · UI STABILITY FIX</div>', unsafe_allow_html=True)
