@@ -394,7 +394,8 @@ def analyze_market(symbol, market, hub, settings):
     bear_mss = bear_mss or recent_bear_break
     add("MSS / CHoCH", bull_mss or bear_mss, "Recent bullish structure break" if recent_bull_break else "Recent bearish structure break" if recent_bear_break else "Bullish structure shift" if bull_mss else "Bearish structure shift" if bear_mss else "No valid displacement break")
     # Candle confirmation: engulfing or strong rejection wick/body ratio.
-    prev, cur = m5.iloc[-2], m5.iloc[-1]
+    # Use the last fully CLOSED M5 candle; never validate a live/forming candle.
+    prev, cur = m5.iloc[-3], m5.iloc[-2]
     bull_engulf = cur.close>cur.open and prev.close<prev.open and cur.close>=prev.open and cur.open<=prev.close
     bear_engulf = cur.close<cur.open and prev.close>prev.open and cur.close<=prev.open and cur.open>=prev.close
     add("M5 candle confirmation", bull_engulf or bear_engulf, "Bullish engulfing" if bull_engulf else "Bearish engulfing" if bear_engulf else "No qualifying engulfing candle")
@@ -471,16 +472,17 @@ def analyze_market(symbol, market, hub, settings):
     if setup_candidates:
         side, setup_type, _ = sorted(setup_candidates, key=lambda x: x[2], reverse=True)[0]
 
-    # Neutral M15 is a lagging/partial read, not a countertrend conflict.
-    # Only an explicitly opposite LTF bias blocks the directional plan.
+    # LTF status is strategy-aware: an opposing M15 is a warning/watch condition,
+    # not a universal veto on every engine. MARKET still requires M5 confirmation.
     ltf_opposed = any(b not in (directional, "NEUTRAL") for b in (m15_bias, m5_bias)) if directional in ("BULLISH", "BEARISH") else True
     ltf_aligned = directional in ("BULLISH", "BEARISH") and m5_bias == directional and m15_bias in (directional, "NEUTRAL")
-    ltf_conflict_resolved = (side == "SELL" and directional == "BEARISH" and m5_bias == "BEARISH" and m15_bias == "NEUTRAL") or (side == "BUY" and directional == "BULLISH" and m5_bias == "BULLISH" and m15_bias == "NEUTRAL")
+    ltf_conflict_resolved = directional in ("BULLISH", "BEARISH") and m5_bias == directional and m15_bias == "NEUTRAL"
     reversal_watch = ltf_opposed
-    ltf_detail = (f"M5 aligned with {directional}; M15 neutral (partial, not blocking)" if ltf_conflict_resolved
+    ltf_detail = (f"M5 aligned with {directional}; M15 neutral (partial)" if ltf_conflict_resolved
                   else f"M15/M5 align with {directional}" if ltf_aligned
-                  else f"Countertrend conflict: M15={m15_bias}, M5={m5_bias}")
-    add("LTF reversal / continuation", ltf_aligned and not reversal_watch, ltf_detail, warning=ltf_conflict_resolved)
+                  else f"Early-watch only: M15={m15_bias}, M5={m5_bias}; wait for M5 confirmation" if directional in ("BULLISH", "BEARISH")
+                  else f"HTF conflict: H4={h4b}, H1={h1b}")
+    add("LTF reversal / continuation", ltf_aligned, ltf_detail, warning=(directional in ("BULLISH", "BEARISH") and not ltf_aligned))
 
     vp_location = "UNAVAILABLE"
     if vp_ok:
@@ -518,34 +520,87 @@ def analyze_market(symbol, market, hub, settings):
     add("ATR / stop integrity", atr is not None and atr > 0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
     add("Liquidity target", tp2 is not None, "Structural swing target identified" if tp2 is not None else "No valid external structural target identified")
 
-    # Market confirmation is strategy-specific. No universal sweep/engulfing gate.
+    # MARKET requires a strategy signal plus same-direction closed M5 confirmation.
+    # M15 disagreement downgrades the idea to EARLY WATCH; it does not erase it.
     market_confirmation = bool(
         side and ((side == "SELL" and (bear_trend or bear_continuation or bear_pullback or classic_sell))
-                  or (side == "BUY" and (bull_trend or bull_continuation or bull_pullback or classic_buy)) )
+                  or (side == "BUY" and (bull_trend or bull_continuation or bull_pullback or classic_buy)))
     )
-    passed_hard = bool(directional in ("BULLISH", "BEARISH") and market_confirmation and sl is not None
-                       and tp2 is not None and session_ok and not reversal_watch and ltf_aligned)
+    m5_market_confirmed = ((side == "SELL" and m5_bias == "BEARISH" and (bearish_momentum or bearish_displacement or bear_mss))
+                           or (side == "BUY" and m5_bias == "BULLISH" and (bullish_momentum or bullish_displacement or bull_mss)))
+    passed_hard = bool(directional in ("BULLISH", "BEARISH") and market_confirmation and m5_market_confirmed
+                       and sl is not None and tp2 is not None and session_ok)
     status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
-    reason = (f"{setup_type}: strategy-specific confirmation, structural stop and target are valid"
-              if passed_hard else "No strategy currently has all of its own entry, invalidation and target conditions")
+    reason = (f"{setup_type}: M5 confirmation, structural invalidation and target are valid"
+              if passed_hard else "No confirmed market entry. See strategy diagnostics and Early Watch conditions.")
+
+    # Build explicit diagnostics for each engine. WATCH is informational, never a market order.
+    engine_status = {}
+    def engine_record(active, watch, side_name, active_reason, watch_reason, inactive_reason):
+        if active:
+            return {"status":"CONFIRMED", "side":side_name, "reason":active_reason}
+        if watch:
+            return {"status":"EARLY WATCH", "side":side_name, "reason":watch_reason}
+        return {"status":"NO SETUP", "side":side_name or "—", "reason":inactive_reason}
+
+    bear_watch = bool(directional == "BEARISH" and bearish_value_support and
+                      (bear_mss or recent_bear_break or bear_pullback_zone is not None) and m5_bias != "BULLISH")
+    bull_watch = bool(directional == "BULLISH" and bullish_value_support and
+                      (bull_mss or recent_bull_break or bull_pullback_zone is not None) and m5_bias != "BEARISH")
+    engine_status["trend_continuation"] = engine_record(
+        bear_trend or bull_trend or bear_continuation or bull_continuation, bear_watch or bull_watch,
+        "SELL" if directional == "BEARISH" else "BUY" if directional == "BULLISH" else "—",
+        "HTF direction, M5 momentum and value/structure conditions align",
+        "HTF direction and value/structure support exist; wait for same-direction M5 close",
+        "Need aligned H4/H1 direction, value support and directional M5 structure")
+    engine_status["pullback"] = engine_record(
+        bear_pullback or bull_pullback,
+        bool((directional == "BEARISH" and bear_pullback_zone and not in_bear_poi) or
+             (directional == "BULLISH" and bull_pullback_zone and not in_bull_poi)),
+        "SELL" if directional == "BEARISH" else "BUY" if directional == "BULLISH" else "—",
+        "Price retested directional POI and closed with momentum",
+        "Directional FVG/OB exists; waiting for price retest and M5 reaction",
+        "No directional FVG/OB pullback condition")
+    engine_status["reversal"] = engine_record(
+        classic_buy or classic_sell,
+        bool((directional == "BEARISH" and sweep_bear) or (directional == "BULLISH" and sweep_bull)),
+        "BUY" if classic_buy or (directional == "BULLISH" and sweep_bull) else "SELL" if classic_sell or (directional == "BEARISH" and sweep_bear) else "—",
+        "Liquidity sweep, structure shift and candle confirmation align",
+        "Counter-side liquidity sweep detected; waiting for MSS and close confirmation",
+        "No qualifying sweep against the active directional narrative")
+    engine_status["breakout"] = engine_record(
+        breakout_side is not None,
+        bool(directional in ("BULLISH", "BEARISH") and
+             ((directional == "BEARISH" and m5_bias in ("NEUTRAL", "BULLISH") and bearish_value_support) or
+              (directional == "BULLISH" and m5_bias in ("NEUTRAL", "BEARISH") and bullish_value_support))),
+        "SELL" if directional == "BEARISH" else "BUY" if directional == "BULLISH" else "—",
+        "Fresh directional BOS and displacement detected; pending trigger may be prepared",
+        "Directional context exists; waiting for closed-candle breakout displacement",
+        "No aligned breakout context or value-area support")
+
+    early_watch = None
+    if not passed_hard:
+        watch_rows = [(k, v) for k, v in engine_status.items() if v["status"] == "EARLY WATCH"]
+        if watch_rows:
+            watch_key, watch_data = watch_rows[0]
+            early_watch = {"engine":watch_key, **watch_data,
+                           "activation":"Wait for a completed M5 candle in the stated direction, then rerun analysis."}
 
     market_order = None
     if passed_hard:
         market_order = {"type":"MARKET", "side":side, "entry":float(entry), "sl":float(sl),
-                        "tp1":float(tp1), "tp2":float(tp2), "status":"READY",
-                        "reason":reason}
+                        "tp1":float(tp1), "tp2":float(tp2), "status":"READY", "reason":reason}
 
-    # Pending breakout is independent from the MARKET decision.
+    # Pending STOP requires a fresh directional BOS and matching M5 bias.
     pending_order = None
-    pending_side = breakout_side or ("SELL" if directional == "BEARISH" else "BUY" if directional == "BULLISH" else None)
-    if pending_side and atr_probe_value and atr_probe_value > 0 and session_ok and not reversal_watch:
+    pending_side = breakout_side
+    if pending_side and atr_probe_value and atr_probe_value > 0 and session_ok:
         recent_closed = m5.iloc[-13:-1]
         trigger_buffer = max(atr_probe_value * 0.05, float(market.get("pip", 0.0001)) * 2)
         trigger = float(recent_closed.low.min() - trigger_buffer) if pending_side == "SELL" else float(recent_closed.high.max() + trigger_buffer)
-        pending_sl = float(m5.tail(24).high.max() + atr_probe_value * 0.20) if pending_side == "SELL" else float(m5.tail(24).low.min() - atr_probe_value * 0.20)
+        pending_sl = float(m5.iloc[-25:-1].high.max() + atr_probe_value * 0.20) if pending_side == "SELL" else float(m5.iloc[-25:-1].low.min() - atr_probe_value * 0.20)
         target = structural_target(pending_side, trigger)
         sign = 1 if pending_side == "BUY" else -1
-        # Only publish a pending plan when breakout direction, stop and target are geometrically valid.
         breakout_context = (pending_side == "SELL" and directional == "BEARISH" and m5_bias == "BEARISH") or (pending_side == "BUY" and directional == "BULLISH" and m5_bias == "BULLISH")
         if breakout_context and target is not None and (float(target)-trigger)*sign > 0 and (trigger-pending_sl)*sign > 0:
             pending_tp2 = float(target)
@@ -583,6 +638,7 @@ def analyze_market(symbol, market, hub, settings):
         "strategy_engines":{"trend_continuation":bool(bear_trend or bull_trend or bear_continuation or bull_continuation),
             "pullback":bool(bear_pullback or bull_pullback), "reversal":bool(classic_buy or classic_sell),
             "breakout":bool(breakout_side)},
+        "engine_status":engine_status, "early_watch":early_watch,
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
@@ -844,17 +900,29 @@ else:
             TP1 <b>{pending_plan['tp1']:.5f}</b><br>TP2 <b>{pending_plan['tp2']:.5f}</b><br>
             <small>{pending_plan['cancel_if']}</small></div>""", unsafe_allow_html=True)
         else:
-            st.info("No valid pending trigger currently. Waiting for a fresh BOS + displacement + liquidity target.")
+            st.info("No pending STOP plan: a fresh directional breakout, aligned M5 structure, valid invalidation and external target must all be present.")
     st.caption("These are analytical order plans only. No broker order is placed automatically.")
     st.markdown("### STRATEGY ENGINE STATUS")
-    engine_state = result.get("strategy_engines", {})
+    engine_details = result.get("engine_status", {})
     engine_cols = st.columns(4)
     for col, (engine_key, engine_label) in zip(engine_cols, [
         ("trend_continuation", "TREND CONTINUATION"), ("pullback", "PULLBACK"),
         ("reversal", "SWEEP REVERSAL"), ("breakout", "BREAKOUT")
     ]):
-        active = bool(engine_state.get(engine_key, False))
-        col.metric(engine_label, "SETUP FOUND" if active else "NO SETUP")
+        detail = engine_details.get(engine_key, {})
+        engine_status_text = detail.get("status", "NO SETUP")
+        status_color = "#4bc58a" if engine_status_text == "CONFIRMED" else "#d9a441" if engine_status_text == "EARLY WATCH" else "#e05d5d"
+        col.markdown(
+            f'<div class="bp-card" style="border-color:{status_color};min-height:150px;">'
+            f'<div style="font-size:11px;color:#aaa;letter-spacing:1px;">{engine_label}</div>'
+            f'<div style="font-size:16px;color:{status_color};font-weight:800;margin:8px 0;">{engine_status_text}</div>'
+            f'<div style="font-size:12px;color:#d6b45b;">{detail.get("side","—")}</div>'
+            f'<small>{detail.get("reason","No diagnostic available")}</small></div>',
+            unsafe_allow_html=True)
+    early = result.get("early_watch")
+    if early:
+        st.markdown("### EARLY OPPORTUNITY WATCH")
+        st.warning(f"{early.get('side','')} · {early.get('engine','').replace('_',' ').upper()} — {early.get('reason','')}. {early.get('activation','')}")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -891,4 +959,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.0.0 · DATA-DRIVEN · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.1.0 · EARLY WATCH · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
