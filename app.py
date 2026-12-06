@@ -586,6 +586,56 @@ def analyze_market(symbol, market, hub, settings):
             early_watch = {"engine":watch_key, **watch_data,
                            "activation":"Wait for a completed M5 candle in the stated direction, then rerun analysis."}
 
+    # PRE-ENTRY is a planning layer between EARLY WATCH and a confirmed order.
+    # It identifies a real directional POI and its activation/invalidation conditions,
+    # but it never creates or submits an order.
+    pre_entry = None
+    if early_watch:
+        watch_side = early_watch.get("side")
+        watch_poi = bear_pullback_zone if watch_side == "SELL" else bull_pullback_zone if watch_side == "BUY" else None
+        if watch_poi and atr is not None and atr > 0:
+            poi_low = float(min(watch_poi["low"], watch_poi["high"]))
+            poi_high = float(max(watch_poi["low"], watch_poi["high"]))
+            # For a pullback entry, a SELL POI should be above price and a BUY POI below price.
+            correct_side_of_price = (poi_high >= price if watch_side == "SELL" else poi_low <= price)
+            price_inside_poi = poi_low <= price <= poi_high
+            target_candidate = structural_target(watch_side, price)
+            preliminary_sl = (poi_high + atr * 0.20) if watch_side == "SELL" else (poi_low - atr * 0.20)
+            target_valid = target_candidate is not None and ((target_candidate < price) if watch_side == "SELL" else (target_candidate > price))
+            # Selling from DISCOUNT / buying from PREMIUM is treated as a chase risk.
+            # The POI retest is mandatory in those locations; no market entry is implied.
+            location_caution = ((watch_side == "SELL" and zone == "DISCOUNT") or
+                                (watch_side == "BUY" and zone == "PREMIUM"))
+            ready = bool(correct_side_of_price and atr > 0 and target_valid and
+                         ((price_inside_poi) or (watch_side == "SELL" and poi_low > price) or
+                          (watch_side == "BUY" and poi_high < price)))
+            activation = (f"Wait for price to retrace into {watch_poi['type']} ({poi_low:.5f}–{poi_high:.5f}), "
+                          f"then require a completed {watch_side.lower()} M5 confirmation candle." if not price_inside_poi
+                          else f"Price is inside {watch_poi['type']}; wait for a completed {watch_side.lower()} M5 rejection/confirmation candle.")
+            if location_caution:
+                activation += " Do not chase at the current price; the POI retest is required because price is in an unfavorable premium/discount location."
+            pre_entry = {
+                "status":"PRE-ENTRY SETUP" if ready else "WAITING FOR PRE-ENTRY",
+                "side":watch_side, "poi_type":watch_poi["type"],
+                "zone_low":poi_low, "zone_high":poi_high,
+                "stop_invalidation":float(preliminary_sl) if correct_side_of_price else None,
+                "target_reference":float(target_candidate) if target_valid else None,
+                "activation":activation,
+                "reason":("Directional POI, ATR buffer and external structural target are available; M5 close is still required."
+                          if ready else "A valid pre-entry plan is not complete: verify POI position, ATR and external target before preparing an order."),
+                "location_caution":location_caution,
+                "order_created":False
+            }
+        else:
+            pre_entry = {
+                "status":"WAITING FOR PRE-ENTRY", "side":watch_side,
+                "poi_type":None, "zone_low":None, "zone_high":None,
+                "stop_invalidation":None, "target_reference":None,
+                "activation":"Wait for a valid directional FVG/OB POI and ATR data before defining a pre-entry zone.",
+                "reason":"No usable directional POI or ATR is available to build a responsible pre-entry plan.",
+                "location_caution":False, "order_created":False
+            }
+
     market_order = None
     if passed_hard:
         market_order = {"type":"MARKET", "side":side, "entry":float(entry), "sl":float(sl),
@@ -638,7 +688,7 @@ def analyze_market(symbol, market, hub, settings):
         "strategy_engines":{"trend_continuation":bool(bear_trend or bull_trend or bear_continuation or bull_continuation),
             "pullback":bool(bear_pullback or bull_pullback), "reversal":bool(classic_buy or classic_sell),
             "breakout":bool(breakout_side)},
-        "engine_status":engine_status, "early_watch":early_watch,
+        "engine_status":engine_status, "early_watch":early_watch, "pre_entry":pre_entry,
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
@@ -646,7 +696,7 @@ def analyze_market(symbol, market, hub, settings):
 def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
-            "market_order":None,"pending_order":None,
+            "market_order":None,"pending_order":None,"pre_entry":None,"early_watch":None,
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
@@ -920,9 +970,27 @@ else:
             f'<small>{detail.get("reason","No diagnostic available")}</small></div>',
             unsafe_allow_html=True)
     early = result.get("early_watch")
+    pre_entry = result.get("pre_entry")
     if early:
         st.markdown("### EARLY OPPORTUNITY WATCH")
         st.warning(f"{early.get('side','')} · {early.get('engine','').replace('_',' ').upper()} — {early.get('reason','')}. {early.get('activation','')}")
+    if pre_entry:
+        st.markdown("### PRE-ENTRY SETUP")
+        pre_status = pre_entry.get("status", "WAITING FOR PRE-ENTRY")
+        pre_color = "#d9a441" if pre_status == "PRE-ENTRY SETUP" else "#8b96a8"
+        pre_cols = st.columns([1.2, 2.8])
+        with pre_cols[0]:
+            st.markdown(f'<div class="bp-card" style="border-color:{pre_color};"><div style="font-size:11px;color:#aaa;letter-spacing:1px;">{pre_entry.get("side","—")} · {pre_entry.get("poi_type") or "POI NOT READY"}</div><div style="font-size:18px;color:{pre_color};font-weight:800;margin:8px 0;">{pre_status}</div><small>Planning stage only · no order created</small></div>', unsafe_allow_html=True)
+        with pre_cols[1]:
+            if pre_entry.get("zone_low") is not None and pre_entry.get("zone_high") is not None:
+                invalidation_text = f'{pre_entry["stop_invalidation"]:.5f}' if pre_entry.get("stop_invalidation") is not None else 'Not valid from current price'
+                target_text = f'{pre_entry["target_reference"]:.5f}' if pre_entry.get("target_reference") is not None else 'Not identified'
+                st.markdown(f'<div class="bp-card"><b>POI RETEST ZONE</b><br>{pre_entry["zone_low"]:.5f} – {pre_entry["zone_high"]:.5f}<hr><b>Preliminary invalidation:</b> {invalidation_text}<br><b>External target reference:</b> {target_text}<br><small>{pre_entry.get("reason", "")}</small></div>', unsafe_allow_html=True)
+            else:
+                st.info(pre_entry.get("reason", "Pre-entry conditions are not ready."))
+        st.info(pre_entry.get("activation", ""))
+        if pre_entry.get("location_caution"):
+            st.warning("LOCATION CAUTION: price is in an unfavorable premium/discount location for this direction. Wait for the POI retest; do not chase the current price.")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -959,4 +1027,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.1.0 · EARLY WATCH · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.2.0 · PRE-ENTRY · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
