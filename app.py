@@ -636,60 +636,105 @@ def analyze_market(symbol, market, hub, settings):
                 "location_caution":False, "order_created":False
             }
 
-    # FAST OPPORTUNITY ENGINE (M5 scalp): independent from H4/H1 alignment so
-    # short intraday moves can be detected, but it still requires a closed M5
-    # impulse/structure break, M15 not opposing, valid ATR stop and >= 1.5R.
+    # FAST OPPORTUNITY ENGINE v1.4: stricter counter-trend validation.
+    # A closed M5 trigger alone is not enough when H4/H1 oppose the trade.
     fast_opportunity = {
         "status": "WAITING", "side": None, "entry": None, "sl": None,
-        "tp1": None, "tp2": None, "rr": None,
-        "reason": "Waiting for a closed M5 impulse with M15 support or neutrality.",
-        "timeframe": "M5 trigger · M15 context", "order_created": False
+        "tp1": None, "tp2": None, "rr": None, "grade": None,
+        "current_price": float(price), "distance_atr": None,
+        "htf_context": f"H4={h4b}; H1={h1b}",
+        "reason": "Waiting for a fresh closed M5 trigger with M15 and higher-timeframe validation.",
+        "timeframe": "M5 trigger · M15 confirmation · H4/H1 context", "order_created": False
     }
-    fast_side = None
     fast_break_buy, fast_break_buy_level = recent_break(m5, "BUY", bars=3, window=8)
     fast_break_sell, fast_break_sell_level = recent_break(m5, "SELL", bars=3, window=8)
-    fast_buy_context = (m5_bias == "BULLISH" and m15_bias in ("BULLISH", "NEUTRAL"))
-    fast_sell_context = (m5_bias == "BEARISH" and m15_bias in ("BEARISH", "NEUTRAL"))
-    fast_buy_trigger = bool(fast_buy_context and (fast_break_buy or (bullish_displacement and bull_engulf)))
-    fast_sell_trigger = bool(fast_sell_context and (fast_break_sell or (bearish_displacement and bear_engulf)))
-    # Avoid ambiguous simultaneous signals and avoid chasing a move already extended.
-    if fast_buy_trigger and not fast_sell_trigger:
-        fast_side = "BUY"
-    elif fast_sell_trigger and not fast_buy_trigger:
-        fast_side = "SELL"
-    if fast_side and atr_probe_value and atr_probe_value > 0:
+    fast_buy_context = (m5_bias == "BULLISH" and m15_bias == "BULLISH")
+    fast_sell_context = (m5_bias == "BEARISH" and m15_bias == "BEARISH")
+    fast_buy_trigger = bool(fast_buy_context and (fast_break_buy or (bullish_displacement and (bull_engulf or bullish_momentum))))
+    fast_sell_trigger = bool(fast_sell_context and (fast_break_sell or (bearish_displacement and (bear_engulf or bearish_momentum))))
+
+    if fast_buy_trigger != fast_sell_trigger:
+        fast_side = "BUY" if fast_buy_trigger else "SELL"
+        side_bias = "BULLISH" if fast_side == "BUY" else "BEARISH"
+        opposite_bias = "BEARISH" if fast_side == "BUY" else "BULLISH"
+        h4_aligned = h4b == side_bias
+        h1_aligned = h1b == side_bias
+        h4_opposed = h4b == opposite_bias
+        h1_opposed = h1b == opposite_bias
+        countertrend = h4_opposed or h1_opposed
+        aligned_trend = h4_aligned and h1b in (side_bias, "NEUTRAL")
+
+        # Counter-trend setups require a complete reversal sequence, not merely
+        # two bullish/bearish lower-timeframe labels.
+        side_sweep = sweep_bull if fast_side == "BUY" else sweep_bear
+        side_mss = bull_mss if fast_side == "BUY" else bear_mss
+        side_m15_break = m15_bull_break if fast_side == "BUY" else m15_bear_break
+        side_displacement = bullish_displacement if fast_side == "BUY" else bearish_displacement
+        side_poi = bull_pullback_zone if fast_side == "BUY" else bear_pullback_zone
+        poi_mid = ((float(side_poi["low"]) + float(side_poi["high"])) / 2) if side_poi else None
+        poi_overlap = bool(side_poi and float(signal_candle.high) >= float(side_poi["low"]) and
+                           float(signal_candle.low) <= float(side_poi["high"]))
+        poi_retested = bool(poi_overlap and poi_mid is not None and
+                            ((fast_side == "BUY" and float(signal_candle.close) > poi_mid) or
+                             (fast_side == "SELL" and float(signal_candle.close) < poi_mid)))
+        reversal_confirmed = bool(side_sweep and side_mss and side_m15_break and
+                                  side_displacement and poi_retested)
+
         fast_entry = float(signal_candle.close)
         fast_recent = m5.iloc[-7:-1]
-        fast_buffer = atr_probe_value * 0.15
-        fast_sl = float(fast_recent.low.min() - fast_buffer) if fast_side == "BUY" else float(fast_recent.high.max() + fast_buffer)
+        fast_buffer = float(atr_probe_value or 0) * 0.15
+        fast_sl = (float(fast_recent.low.min() - fast_buffer) if fast_side == "BUY"
+                   else float(fast_recent.high.max() + fast_buffer))
         fast_risk = (fast_entry - fast_sl) if fast_side == "BUY" else (fast_sl - fast_entry)
-        # A fast trade is valid only when the closed candle is not too far from live price.
         chase_distance = abs(float(price) - fast_entry)
-        fast_target_distance = fast_risk * 1.5
-        fast_valid = bool(fast_risk > 0 and chase_distance <= atr_probe_value * 0.60)
-        if fast_valid:
-            fast_tp2 = fast_entry + fast_target_distance if fast_side == "BUY" else fast_entry - fast_target_distance
+        distance_atr = chase_distance / float(atr_probe_value) if atr_probe_value and atr_probe_value > 0 else None
+        # A trigger is considered stale/chased beyond 0.35 ATR from its entry.
+        fresh_price = bool(distance_atr is not None and distance_atr <= 0.35)
+        risk_valid = bool(atr_probe_value and atr_probe_value > 0 and fast_risk > 0 and
+                          fast_risk <= atr_probe_value * 1.80)
+
+        # Counter-trend is only eligible after sweep + MSS + M15 break + displacement
+        # and an actual POI retest. Otherwise downgrade to WAITING, never CONFIRMED.
+        if countertrend and not reversal_confirmed:
+            fast_opportunity.update({
+                "status": "WAITING FOR REVERSAL CONFIRMATION", "side": fast_side,
+                "distance_atr": distance_atr,
+                "reason": (f"Counter-trend {fast_side}: H4={h4b}, H1={h1b}. Requires same-side liquidity sweep, "
+                           "MSS/CHoCH, M15 structure break, displacement and POI retest before confirmation."),
+            })
+        elif not fresh_price:
+            fast_opportunity.update({
+                "status": "SETUP EXPIRED / CHASED", "side": fast_side,
+                "distance_atr": distance_atr,
+                "reason": "Current price is more than 0.35 ATR from the closed-candle trigger. Do not chase; wait for a new trigger or retest.",
+            })
+        elif not risk_valid:
+            fast_opportunity.update({
+                "status": "WAITING FOR VALID RISK", "side": fast_side,
+                "distance_atr": distance_atr,
+                "reason": "M5/M15 trigger exists, but ATR or structural stop distance is invalid.",
+            })
+        else:
             fast_tp1 = fast_entry + fast_risk if fast_side == "BUY" else fast_entry - fast_risk
+            fast_tp2 = fast_entry + fast_risk * 1.5 if fast_side == "BUY" else fast_entry - fast_risk * 1.5
+            grade = "A" if aligned_trend else "B"
+            if countertrend:
+                grade = "B"  # only possible after the strict reversal sequence above
             fast_opportunity = {
                 "status": "CONFIRMED FAST SETUP", "side": fast_side,
                 "entry": fast_entry, "sl": fast_sl, "tp1": fast_tp1,
-                "tp2": fast_tp2, "rr": 1.5,
-                "reason": "Closed M5 impulse/structure trigger with M15 support; targets are risk-multiple based.",
-                "timeframe": "M5 trigger · M15 context", "order_created": False
+                "tp2": fast_tp2, "rr": 1.5, "grade": grade,
+                "current_price": float(price), "distance_atr": distance_atr,
+                "htf_context": f"H4={h4b}; H1={h1b}",
+                "reason": ("A-grade: M5/M15 trigger aligned with H4/H1 context." if grade == "A"
+                           else "B-grade: valid fast trigger with neutral/qualified reversal context."),
+                "timeframe": "M5 trigger · M15 confirmation · H4/H1 context", "order_created": False
             }
-        else:
-            fast_opportunity["status"] = "SETUP EXPIRED / CHASED"
-            fast_opportunity["side"] = fast_side
-            fast_opportunity["reason"] = "The M5 trigger moved too far from its closed-candle entry; wait for a fresh pullback or new trigger."
-    elif fast_side:
-        fast_opportunity["status"] = "WAITING FOR VALID RISK"
-        fast_opportunity["side"] = fast_side
-        fast_opportunity["reason"] = "M5 trigger detected, but ATR/stop geometry is not valid."
-    elif m5_bias in ("BULLISH", "BEARISH") and m15_bias in (m5_bias, "NEUTRAL"):
+    elif m5_bias in ("BULLISH", "BEARISH") and m15_bias != m5_bias:
+        fast_opportunity["reason"] = f"M5/M15 conflict: M5={m5_bias}, M15={m15_bias}; no confirmed fast setup."
+    elif m5_bias in ("BULLISH", "BEARISH"):
         fast_opportunity["side"] = "BUY" if m5_bias == "BULLISH" else "SELL"
-        fast_opportunity["reason"] = "Short-term direction exists; waiting for a fresh closed M5 displacement or micro-BOS."
-    elif m5_bias in ("BULLISH", "BEARISH") and m15_bias not in (m5_bias, "NEUTRAL"):
-        fast_opportunity["reason"] = f"M5/M15 conflict: M5={m5_bias}, M15={m15_bias}; no fast setup until conflict resolves."
+        fast_opportunity["reason"] = "M5/M15 direction exists, but a fresh closed-candle BOS or displacement trigger is missing."
 
     market_order = None
     if passed_hard:
@@ -1058,10 +1103,11 @@ else:
         st.markdown(f'<div class="bp-card" style="border-color:{fast_color};"><div style="font-size:11px;color:#aaa;letter-spacing:1px;">{fast_side} · M5 SCALP</div><div style="font-size:17px;color:{fast_color};font-weight:800;margin:8px 0;">{fast_status}</div><small>{fast.get("timeframe", "M5 trigger · M15 context")}</small></div>', unsafe_allow_html=True)
     with fast_cols[1]:
         if fast_status == "CONFIRMED FAST SETUP":
-            st.markdown(f'<div class="bp-card"><b>ENTRY</b> {fast["entry"]:.5f} &nbsp; <b>SL</b> {fast["sl"]:.5f}<br><b>TP1</b> {fast["tp1"]:.5f} &nbsp; <b>TP2</b> {fast["tp2"]:.5f}<br><small>Planned reward/risk: 1:{fast.get("rr", 1.5):.1f} · Closed-candle trigger · No order is sent</small></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="bp-card"><b>GRADE</b> {fast.get("grade", "—")} &nbsp; <b>ENTRY</b> {fast["entry"]:.5f} &nbsp; <b>SL</b> {fast["sl"]:.5f}<br><b>TP1</b> {fast["tp1"]:.5f} &nbsp; <b>TP2</b> {fast["tp2"]:.5f}<br><b>CURRENT</b> {fast.get("current_price", float("nan")):.5f} &nbsp; <b>ENTRY GAP</b> {fast.get("distance_atr", float("nan")):.2f} ATR<br><small>Planned reward/risk: 1:{fast.get("rr", 1.5):.1f} · {fast.get("htf_context", "")} · Closed-candle trigger · No order is sent</small></div>', unsafe_allow_html=True)
+            st.caption(fast.get("reason", ""))
         else:
             st.info(fast.get("reason", "No fast opportunity currently meets the conditions."))
-    st.caption("Fast setups are separate from the main H4/H1 swing engine. They use closed M5 candles with M15 context; they are analytical plans only and never execute broker orders.")
+    st.caption("FAST v1.4: M5/M15 must agree; counter-trend signals require sweep + MSS/CHoCH + M15 break + displacement + POI retest. Triggers more than 0.35 ATR from current price expire. Analytical only; no broker orders are sent.")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -1098,4 +1144,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.3.0 · FAST OPPORTUNITIES · PRE-ENTRY · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.4.0 · FAST QUALITY FILTER · PRE-ENTRY · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
