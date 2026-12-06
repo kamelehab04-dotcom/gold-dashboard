@@ -35,6 +35,7 @@ TIMEFRAMES = {
     "D1": {"interval": "1d", "period": "2y"},
     "H4": {"interval": "1h", "period": "730d", "resample": "4h"},
     "H1": {"interval": "1h", "period": "730d"},
+    "M30": {"interval": "30m", "period": "60d"},
     "M15": {"interval": "15m", "period": "60d"},
     "M5": {"interval": "5m", "period": "60d"},
 }
@@ -77,7 +78,7 @@ class MarketDataHub:
 
     def _yahoo(self, market, tf):
         import yfinance as yf
-        cfg = {"D1": ("1d", "2y"), "H4": ("1h", "730d"), "H1": ("1h", "730d"), "M15": ("15m", "60d"), "M5": ("5m", "60d")}[tf]
+        cfg = {"D1": ("1d", "2y"), "H4": ("1h", "730d"), "H1": ("1h", "730d"), "M30": ("15m", "60d"), "M15": ("15m", "60d"), "M5": ("5m", "60d")}[tf]
         raw = yf.download(market["yahoo"], period=cfg[1], interval=cfg[0], auto_adjust=False, progress=False, threads=False)
         if raw is None or raw.empty:
             return None
@@ -87,6 +88,8 @@ class MarketDataHub:
         out = self._normalize(raw)
         if out is not None and tf == "H4":
             out = out.resample("4h").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna()
+        elif out is not None and tf == "M30":
+            out = out.resample("30min").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna()
         return out
 
     def _binance(self, market, tf):
@@ -95,7 +98,7 @@ class MarketDataHub:
         symbol = market.get("binance")
         if not symbol:
             return None
-        timeframe = {"D1":"1d","H4":"4h","H1":"1h","M15":"15m","M5":"5m"}[tf]
+        timeframe = {"D1":"1d","H4":"4h","H1":"1h","M30":"30m","M15":"15m","M5":"5m"}[tf]
         rows = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=500)
         if not rows:
             return None
@@ -107,7 +110,7 @@ class MarketDataHub:
         key = os.getenv("TWELVEDATA_API_KEY", "").strip()
         if not key:
             return None
-        interval = {"D1":"1day","H4":"4h","H1":"1h","M15":"15min","M5":"5min"}[tf]
+        interval = {"D1":"1day","H4":"4h","H1":"1h","M30":"30min","M15":"15min","M5":"5min"}[tf]
         url = "https://api.twelvedata.com/time_series"
         r = requests.get(url, params={"symbol":market["td"],"interval":interval,"outputsize":500,"apikey":key}, timeout=18)
         r.raise_for_status()
@@ -303,7 +306,7 @@ def analyze_market(symbol, market, hub, settings):
         else:
             errors.append(f"{tf} unavailable: {meta.get('error','No data')}")
     tf_info = {}
-    for tf in ["D1","H4","H1","M15","M5"]:
+    for tf in ["D1","H4","H1","M30","M15","M5"]:
         if tf in frames:
             b, s, d = _structure(frames[tf])
             tf_info[tf] = {"bias":b,"structure":s,"detail":d}
@@ -312,7 +315,7 @@ def analyze_market(symbol, market, hub, settings):
     checklist = []
     def add(name, passed, detail, warning=False):
         checklist.append({"name":name,"passed":bool(passed),"detail":detail,"warning":warning})
-    required = ["D1","H4","H1","M15","M5"]
+    required = ["D1","H4","H1","M15","M5"]  # M30 is an optional volume-profile context feed
     data_ok = all(t in frames for t in required)
     add("Multi-timeframe data", data_ok, "All five timeframes loaded" if data_ok else "One or more required timeframes are missing")
     if not data_ok:
@@ -338,6 +341,7 @@ def analyze_market(symbol, market, hub, settings):
         return stale_result
 
     d1, h4, h1, m15, m5 = [frames[t] for t in required]
+    m30 = frames.get("M30")
     d1b, h4b, h1b = tf_info["D1"]["bias"], tf_info["H4"]["bias"], tf_info["H1"]["bias"]
     # H4/H1 define the active higher-timeframe narrative; D1 is contextual.
     directional = "BULLISH" if h4b == h1b == "BULLISH" else "BEARISH" if h4b == h1b == "BEARISH" else "MIXED"
@@ -351,9 +355,10 @@ def analyze_market(symbol, market, hub, settings):
     add("Liquidity sweep", sweep_bull or sweep_bear, "Bullish sweep detected" if sweep_bull else "Bearish sweep detected" if sweep_bear else "No confirmed sweep on M15/M5")
     fvg, ob = _fvg_ob(h1)
     add("Institutional POI", bool(fvg or ob), f"FVG: {fvg['type'] if fvg else 'N/A'}; OB: {ob['type'] if ob else 'N/A'}")
-    vp = _volume_profile(h1, settings.get("vp_lookback",150))
+    vp = _volume_profile(m30, settings.get("vp_lookback",150)) if m30 is not None else {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0}
+    vp["timeframe"] = "M30"
     vp_ok = vp["POC"] is not None
-    add("Volume Profile", vp_ok, f"POC={vp['POC']:.5f}; VAH={vp['VAH']:.5f}; VAL={vp['VAL']:.5f}; value area={vp.get('coverage',0):.0%}" if vp_ok else "Volume unavailable; VP cannot be calculated", warning=True)
+    add("Volume Profile", vp_ok, f"M30 POC={vp['POC']:.5f}; VAH={vp['VAH']:.5f}; VAL={vp['VAL']:.5f}; value area={vp.get('coverage',0):.0%}" if vp_ok else "M30 volume unavailable; VP is informational and will not block a valid setup", warning=True)
 
     # Dealing range based on last 80 H4 candles.
     dr = h4.tail(80)
@@ -441,12 +446,19 @@ def analyze_market(symbol, market, hub, settings):
     m15_bias = tf_info["M15"]["bias"]
     bearish_value_support = bool(vp_ok and price < vp["VAL"])
     bullish_value_support = bool(vp_ok and price > vp["VAH"])
-    bear_trend = bool(directional == "BEARISH" and m5_bias == "BEARISH"
-        and m15_bias in ("BEARISH", "NEUTRAL") and (bearish_momentum or bearish_displacement)
-        and (bearish_value_support or bear_continuation))
-    bull_trend = bool(directional == "BULLISH" and m5_bias == "BULLISH"
-        and m15_bias in ("BULLISH", "NEUTRAL") and (bullish_momentum or bullish_displacement)
-        and (bullish_value_support or bull_continuation))
+    # Continuation now uses H4/H1 for direction and M15+M5 for execution confirmation.
+    # M30 Volume Profile is confluence, not a mandatory gate: a missing/neutral VP must not
+    # suppress a technically confirmed setup.
+    bear_ltf_confirm = bool(m15_bias == "BEARISH" and m5_bias == "BEARISH" and
+                            (m15_bear_break or recent_bear_break or bearish_displacement) and
+                            (bearish_momentum or bearish_displacement or recent_bear_break))
+    bull_ltf_confirm = bool(m15_bias == "BULLISH" and m5_bias == "BULLISH" and
+                            (m15_bull_break or recent_bull_break or bullish_displacement) and
+                            (bullish_momentum or bullish_displacement or recent_bull_break))
+    bear_trend = bool(directional == "BEARISH" and bear_ltf_confirm and
+                      (bearish_value_support or bear_continuation or recent_bear_break or m15_bear_break or bearish_displacement))
+    bull_trend = bool(directional == "BULLISH" and bull_ltf_confirm and
+                      (bullish_value_support or bull_continuation or recent_bull_break or m15_bull_break or bullish_displacement))
 
     # Reversal engine remains intentionally stricter than continuation.
     classic_buy = directional == "BULLISH" and zone == "DISCOUNT" and sweep_bull and bull_mss and (bull_engulf or bullish_displacement)
@@ -1277,7 +1289,7 @@ else:
             st.caption(fast.get("reason", ""))
         else:
             st.info(fast.get("reason", "No fast opportunity currently meets the conditions."))
-    st.caption("FAST v1.5: Separate aligned momentum, counter-trend momentum continuation (H1/M15 + BOS + displacement + POI retest), and strict counter-trend reversal (sweep + MSS/CHoCH + M15 break + displacement + POI retest). Triggers more than 0.35 ATR from current price expire. Analytical only; no broker orders are sent.")
+    st.caption("Workflow: H4/H1 direction · M30 Volume Profile (POC/VAH/VAL) · M15 setup confirmation · M5 execution confirmation. VP is confluence, not a hard entry gate. Counter-trend reversals retain stricter confirmation. Analytical only; no broker orders are sent.")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -1289,13 +1301,13 @@ else:
         info = result["timeframes"].get(tf, {})
         with col:
             st.markdown(f'<div class="bp-card"><div class="bp-muted">{tf}</div><h3>{info.get("bias","N/A")}</h3><div>{info.get("structure","No data")}</div><small>{info.get("detail","")}</small></div>', unsafe_allow_html=True)
-    st.markdown("### PRICE ACTION & VOLUME PROFILE")
+    st.markdown("### PRICE ACTION & VOLUME PROFILE · M30")
     chart_col, profile_col = st.columns([2.2, 1])
     with chart_col:
         render_market_chart(result.get("chart"))
     with profile_col:
         vp = result.get("volume_profile", {})
-        st.markdown('<div class="bp-card"><h4>VOLUME PROFILE</h4>', unsafe_allow_html=True)
+        st.markdown('<div class="bp-card"><h4>VOLUME PROFILE · M30</h4>', unsafe_allow_html=True)
         for key in ["POC", "VAH", "VAL", "HVN"]:
             val = vp.get(key)
             st.metric(key, f"{val:.5f}" if isinstance(val, (float, int)) else "Unavailable")
@@ -1314,4 +1326,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.6.1 · CONTINUOUS SCANNER · UI STABILITY FIX</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.7.0 · M30 VOLUME PROFILE · H4/H1 BIAS · M15/M5 CONFIRMATION</div>', unsafe_allow_html=True)
