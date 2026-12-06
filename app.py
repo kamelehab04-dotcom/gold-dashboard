@@ -440,6 +440,10 @@ def analyze_market(symbol, market, hub, settings):
         and atr_probe_value and bull_distance is not None and price > bull_break_level
         and bull_distance <= atr_probe_value * max_chase_atr)
 
+    # Define execution-frame biases before any setup engine references them.
+    m5_bias = tf_info["M5"]["bias"]
+    m15_bias = tf_info["M15"]["bias"]
+
     bull_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BULLISH")), None)
     bear_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BEARISH")), None)
     in_bull_poi = bool(bull_pullback_zone and bull_pullback_zone["low"] <= price <= bull_pullback_zone["high"])
@@ -454,8 +458,6 @@ def analyze_market(symbol, market, hub, settings):
     # Trend continuation does NOT require a new sweep or fresh BOS every time.
     # It requires aligned HTF direction, M5 directional structure, closed-candle momentum,
     # and supportive value-area location (or a fresh BOS/displacement).
-    m5_bias = tf_info["M5"]["bias"]
-    m15_bias = tf_info["M15"]["bias"]
     bearish_value_support = bool(vp_ok and price < vp["VAL"])
     bullish_value_support = bool(vp_ok and price > vp["VAH"])
     # Continuation now uses H4/H1 for direction and M15+M5 for execution confirmation.
