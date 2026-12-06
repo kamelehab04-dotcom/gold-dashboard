@@ -636,6 +636,61 @@ def analyze_market(symbol, market, hub, settings):
                 "location_caution":False, "order_created":False
             }
 
+    # FAST OPPORTUNITY ENGINE (M5 scalp): independent from H4/H1 alignment so
+    # short intraday moves can be detected, but it still requires a closed M5
+    # impulse/structure break, M15 not opposing, valid ATR stop and >= 1.5R.
+    fast_opportunity = {
+        "status": "WAITING", "side": None, "entry": None, "sl": None,
+        "tp1": None, "tp2": None, "rr": None,
+        "reason": "Waiting for a closed M5 impulse with M15 support or neutrality.",
+        "timeframe": "M5 trigger · M15 context", "order_created": False
+    }
+    fast_side = None
+    fast_break_buy, fast_break_buy_level = recent_break(m5, "BUY", bars=3, window=8)
+    fast_break_sell, fast_break_sell_level = recent_break(m5, "SELL", bars=3, window=8)
+    fast_buy_context = (m5_bias == "BULLISH" and m15_bias in ("BULLISH", "NEUTRAL"))
+    fast_sell_context = (m5_bias == "BEARISH" and m15_bias in ("BEARISH", "NEUTRAL"))
+    fast_buy_trigger = bool(fast_buy_context and (fast_break_buy or (bullish_displacement and bull_engulf)))
+    fast_sell_trigger = bool(fast_sell_context and (fast_break_sell or (bearish_displacement and bear_engulf)))
+    # Avoid ambiguous simultaneous signals and avoid chasing a move already extended.
+    if fast_buy_trigger and not fast_sell_trigger:
+        fast_side = "BUY"
+    elif fast_sell_trigger and not fast_buy_trigger:
+        fast_side = "SELL"
+    if fast_side and atr_probe_value and atr_probe_value > 0:
+        fast_entry = float(signal_candle.close)
+        fast_recent = m5.iloc[-7:-1]
+        fast_buffer = atr_probe_value * 0.15
+        fast_sl = float(fast_recent.low.min() - fast_buffer) if fast_side == "BUY" else float(fast_recent.high.max() + fast_buffer)
+        fast_risk = (fast_entry - fast_sl) if fast_side == "BUY" else (fast_sl - fast_entry)
+        # A fast trade is valid only when the closed candle is not too far from live price.
+        chase_distance = abs(float(price) - fast_entry)
+        fast_target_distance = fast_risk * 1.5
+        fast_valid = bool(fast_risk > 0 and chase_distance <= atr_probe_value * 0.60)
+        if fast_valid:
+            fast_tp2 = fast_entry + fast_target_distance if fast_side == "BUY" else fast_entry - fast_target_distance
+            fast_tp1 = fast_entry + fast_risk if fast_side == "BUY" else fast_entry - fast_risk
+            fast_opportunity = {
+                "status": "CONFIRMED FAST SETUP", "side": fast_side,
+                "entry": fast_entry, "sl": fast_sl, "tp1": fast_tp1,
+                "tp2": fast_tp2, "rr": 1.5,
+                "reason": "Closed M5 impulse/structure trigger with M15 support; targets are risk-multiple based.",
+                "timeframe": "M5 trigger · M15 context", "order_created": False
+            }
+        else:
+            fast_opportunity["status"] = "SETUP EXPIRED / CHASED"
+            fast_opportunity["side"] = fast_side
+            fast_opportunity["reason"] = "The M5 trigger moved too far from its closed-candle entry; wait for a fresh pullback or new trigger."
+    elif fast_side:
+        fast_opportunity["status"] = "WAITING FOR VALID RISK"
+        fast_opportunity["side"] = fast_side
+        fast_opportunity["reason"] = "M5 trigger detected, but ATR/stop geometry is not valid."
+    elif m5_bias in ("BULLISH", "BEARISH") and m15_bias in (m5_bias, "NEUTRAL"):
+        fast_opportunity["side"] = "BUY" if m5_bias == "BULLISH" else "SELL"
+        fast_opportunity["reason"] = "Short-term direction exists; waiting for a fresh closed M5 displacement or micro-BOS."
+    elif m5_bias in ("BULLISH", "BEARISH") and m15_bias not in (m5_bias, "NEUTRAL"):
+        fast_opportunity["reason"] = f"M5/M15 conflict: M5={m5_bias}, M15={m15_bias}; no fast setup until conflict resolves."
+
     market_order = None
     if passed_hard:
         market_order = {"type":"MARKET", "side":side, "entry":float(entry), "sl":float(sl),
@@ -689,6 +744,7 @@ def analyze_market(symbol, market, hub, settings):
             "pullback":bool(bear_pullback or bull_pullback), "reversal":bool(classic_buy or classic_sell),
             "breakout":bool(breakout_side)},
         "engine_status":engine_status, "early_watch":early_watch, "pre_entry":pre_entry,
+        "fast_opportunity":fast_opportunity,
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
@@ -697,6 +753,7 @@ def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
             "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
             "market_order":None,"pending_order":None,"pre_entry":None,"early_watch":None,
+            "fast_opportunity":{"status":"UNAVAILABLE","side":None,"reason":"Required market data is incomplete.","order_created":False},
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
@@ -991,6 +1048,20 @@ else:
         st.info(pre_entry.get("activation", ""))
         if pre_entry.get("location_caution"):
             st.warning("LOCATION CAUTION: price is in an unfavorable premium/discount location for this direction. Wait for the POI retest; do not chase the current price.")
+    fast = result.get("fast_opportunity") or {}
+    st.markdown("### FAST OPPORTUNITIES · M5 SCALP")
+    fast_status = fast.get("status", "UNAVAILABLE")
+    fast_color = "#36c98f" if fast_status == "CONFIRMED FAST SETUP" else "#d9a441" if fast_status.startswith("WAITING") else "#8b96a8"
+    fast_side = fast.get("side") or "—"
+    fast_cols = st.columns([1.1, 2.9])
+    with fast_cols[0]:
+        st.markdown(f'<div class="bp-card" style="border-color:{fast_color};"><div style="font-size:11px;color:#aaa;letter-spacing:1px;">{fast_side} · M5 SCALP</div><div style="font-size:17px;color:{fast_color};font-weight:800;margin:8px 0;">{fast_status}</div><small>{fast.get("timeframe", "M5 trigger · M15 context")}</small></div>', unsafe_allow_html=True)
+    with fast_cols[1]:
+        if fast_status == "CONFIRMED FAST SETUP":
+            st.markdown(f'<div class="bp-card"><b>ENTRY</b> {fast["entry"]:.5f} &nbsp; <b>SL</b> {fast["sl"]:.5f}<br><b>TP1</b> {fast["tp1"]:.5f} &nbsp; <b>TP2</b> {fast["tp2"]:.5f}<br><small>Planned reward/risk: 1:{fast.get("rr", 1.5):.1f} · Closed-candle trigger · No order is sent</small></div>', unsafe_allow_html=True)
+        else:
+            st.info(fast.get("reason", "No fast opportunity currently meets the conditions."))
+    st.caption("Fast setups are separate from the main H4/H1 swing engine. They use closed M5 candles with M15 context; they are analytical plans only and never execute broker orders.")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -1027,4 +1098,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.2.0 · PRE-ENTRY · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.3.0 · FAST OPPORTUNITIES · PRE-ENTRY · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
