@@ -343,10 +343,18 @@ def analyze_market(symbol, market, hub, settings):
     d1, h4, h1, m15, m5 = [frames[t] for t in required]
     m30 = frames.get("M30")
     d1b, h4b, h1b = tf_info["D1"]["bias"], tf_info["H4"]["bias"], tf_info["H1"]["bias"]
-    # H4/H1 define the active higher-timeframe narrative; D1 is contextual.
-    directional = "BULLISH" if h4b == h1b == "BULLISH" else "BEARISH" if h4b == h1b == "BEARISH" else "MIXED"
+    # H4 is the primary narrative. H1 confirms, soft-conflicts, or is neutral;
+    # a neutral H1 no longer erases a usable H4 trend. Opposing H4/H1 remains mixed.
+    if h4b in ("BULLISH", "BEARISH"):
+        directional = h4b if h1b in (h4b, "NEUTRAL") else "MIXED"
+    elif h1b in ("BULLISH", "BEARISH"):
+        directional = h1b
+    else:
+        directional = "MIXED"
+    htf_grade = ("A" if directional in ("BULLISH", "BEARISH") and h4b == h1b == directional
+                 else "B" if directional in ("BULLISH", "BEARISH") else "C")
     d1_conflict = d1b not in (directional, "NEUTRAL") if directional != "MIXED" else False
-    add("HTF alignment", directional != "MIXED", f"H4={h4b}; H1={h1b}; D1={d1b} (context only)", warning=(directional != "MIXED" and d1_conflict))
+    add("HTF alignment", directional != "MIXED", f"H4={h4b}; H1={h1b}; D1={d1b} (D1 context only; HTF grade {htf_grade})", warning=(directional != "MIXED" and (d1_conflict or htf_grade == "B")))
     price = float(m5.close.iloc[-1])
     h4_liq = _liquidity(h4)
     m15_liq = _liquidity(m15)
@@ -436,8 +444,12 @@ def analyze_market(symbol, market, hub, settings):
     bear_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BEARISH")), None)
     in_bull_poi = bool(bull_pullback_zone and bull_pullback_zone["low"] <= price <= bull_pullback_zone["high"])
     in_bear_poi = bool(bear_pullback_zone and bear_pullback_zone["low"] <= price <= bear_pullback_zone["high"])
-    bull_pullback = bool(directional == "BULLISH" and in_bull_poi and bullish_momentum)
-    bear_pullback = bool(directional == "BEARISH" and in_bear_poi and bearish_momentum)
+    # Pullback needs a directional H4/H1 narrative, a real POI retest, and
+    # agreement from both execution frames. A sweep is not required for a pullback.
+    bull_pullback = bool(directional == "BULLISH" and m15_bias in ("BULLISH", "NEUTRAL") and
+                         m5_bias == "BULLISH" and in_bull_poi and (bullish_momentum or bullish_displacement))
+    bear_pullback = bool(directional == "BEARISH" and m15_bias in ("BEARISH", "NEUTRAL") and
+                         m5_bias == "BEARISH" and in_bear_poi and (bearish_momentum or bearish_displacement))
 
     # Trend continuation does NOT require a new sweep or fresh BOS every time.
     # It requires aligned HTF direction, M5 directional structure, closed-candle momentum,
@@ -460,9 +472,17 @@ def analyze_market(symbol, market, hub, settings):
     bull_trend = bool(directional == "BULLISH" and bull_ltf_confirm and
                       (bullish_value_support or bull_continuation or recent_bull_break or m15_bull_break or bullish_displacement))
 
-    # Reversal engine remains intentionally stricter than continuation.
-    classic_buy = directional == "BULLISH" and zone == "DISCOUNT" and sweep_bull and bull_mss and (bull_engulf or bullish_displacement)
-    classic_sell = directional == "BEARISH" and zone == "PREMIUM" and sweep_bear and bear_mss and (bear_engulf or bearish_displacement)
+    # Reversal is independent from the old HTF direction, but has a strict
+    # proof chain: liquidity sweep -> MSS -> M15 break -> M5 displacement/close.
+    # This allows a genuine reversal without treating a single wick as a trade.
+    bull_reversal_proof = bool(sweep_bull and bull_mss and m15_bull_break and
+                               m5_bias == "BULLISH" and bullish_displacement and
+                               (bull_engulf or bullish_momentum))
+    bear_reversal_proof = bool(sweep_bear and bear_mss and m15_bear_break and
+                               m5_bias == "BEARISH" and bearish_displacement and
+                               (bear_engulf or bearish_momentum))
+    classic_buy = bool(bull_reversal_proof and zone == "DISCOUNT")
+    classic_sell = bool(bear_reversal_proof and zone == "PREMIUM")
     setup_candidates = []
     if classic_buy: setup_candidates.append(("BUY", "SWEEP REVERSAL", 6))
     if classic_sell: setup_candidates.append(("SELL", "SWEEP REVERSAL", 6))
@@ -813,7 +833,11 @@ def analyze_market(symbol, market, hub, settings):
         "market_order":market_order,"pending_order":pending_order,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,"setup_candidates":[{"side":x[0],"setup":x[1],"priority":x[2]} for x in setup_candidates],
+        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,
+        "setup_grade":("A" if passed_hard and htf_grade == "A" and m15_bias == m5_bias == directional else
+                       "B" if passed_hard else "C" if early_watch else "—"),
+        "htf_grade":htf_grade,
+        "setup_candidates":[{"side":x[0],"setup":x[1],"priority":x[2]} for x in setup_candidates],
         "strategy_engines":{"trend_continuation":bool(bear_trend or bull_trend or bear_continuation or bull_continuation),
             "pullback":bool(bear_pullback or bull_pullback), "reversal":bool(classic_buy or classic_sell),
             "breakout":bool(breakout_side)},
@@ -878,7 +902,7 @@ def render_signal(r):
         col.metric(label, f"{val:.5f}" if isinstance(val,(int,float)) else "—")
     x,y = st.columns(2)
     x.metric("SESSION", r.get("session","N/A"))
-    y.metric("SETUP", r.get("setup_type", "STRUCTURE + LIQUIDITY"))
+    y.metric("SETUP / GRADE", f"{r.get('setup_type', 'STRUCTURE + LIQUIDITY')} · {r.get('setup_grade', '—')}")
 
 def render_stage(stage):
     passed = stage["passed"]
@@ -1002,7 +1026,7 @@ def _run_continuous_market_scan(hub, settings, symbols=None):
     symbols = symbols or list(MARKETS.keys())
     tracker = st.session_state.fast_trade_tracker
     history = st.session_state.opportunity_history
-    errors, qualified, fast_count = [], [], 0
+    errors, qualified, fast_count, diagnostics = [], [], 0, []
     # Keep the auto-refresh fragment's element tree stable. Transient
     # st.empty()/st.progress() nodes repeatedly mounted and removed here,
     # which can trigger React removeChild errors during fragment reruns.
@@ -1012,6 +1036,18 @@ def _run_continuous_market_scan(hub, settings, symbols=None):
             _update_fast_tracker(scan_result, tracker, history)
             _record_fast_result(scan_result, history, tracker)
             fast = scan_result.get("fast_opportunity") or {}
+            diagnostics.append({
+                "Symbol": scan_symbol,
+                "Decision": scan_result.get("status", "UNKNOWN"),
+                "HTF grade": scan_result.get("htf_grade", "—"),
+                "Setup grade": scan_result.get("setup_grade", "—"),
+                "H4": (scan_result.get("timeframes", {}).get("H4", {}) or {}).get("bias", "—"),
+                "H1": (scan_result.get("timeframes", {}).get("H1", {}) or {}).get("bias", "—"),
+                "M15": (scan_result.get("timeframes", {}).get("M15", {}) or {}).get("bias", "—"),
+                "M5": (scan_result.get("timeframes", {}).get("M5", {}) or {}).get("bias", "—"),
+                "Fast tracker": fast.get("status", "—"),
+                "Reason": scan_result.get("reason", "—")
+            })
             if fast.get("status") == "CONFIRMED FAST SETUP":
                 fast_count += 1
             market_plan = scan_result.get("market_order")
@@ -1028,7 +1064,7 @@ def _run_continuous_market_scan(hub, settings, symbols=None):
             errors.append(f"{scan_symbol}: {str(exc)[:160]}")
     scan_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     st.session_state.qualified_trade_scan = {
-        "results": qualified, "errors": errors, "scanned": len(symbols), "time": scan_time
+        "results": qualified, "diagnostics": diagnostics, "errors": errors, "scanned": len(symbols), "time": scan_time
     }
     st.session_state.last_continuous_scan = scan_time
     st.session_state.last_scan_fast_count = fast_count
@@ -1133,6 +1169,17 @@ if scan_state is not None:
         f"Last scan: {scan_state['time']} · Markets scanned: {scan_state['scanned']} · "
         f"Qualified orders: {len(scan_state['results'])}"
     )
+    diagnostics = scan_state.get("diagnostics", [])
+    if diagnostics:
+        grade_a = sum(1 for x in diagnostics if x.get("HTF grade") == "A")
+        grade_b = sum(1 for x in diagnostics if x.get("HTF grade") == "B")
+        grade_c = sum(1 for x in diagnostics if x.get("HTF grade") == "C")
+        d1, d2, d3 = st.columns(3)
+        d1.metric("HTF GRADE A · ALIGNED", grade_a)
+        d2.metric("HTF GRADE B · PARTIAL", grade_b)
+        d3.metric("HTF GRADE C · MIXED", grade_c)
+        with st.expander("All-market engine diagnostics"):
+            st.dataframe(pd.DataFrame(diagnostics), use_container_width=True, hide_index=True)
     if scan_state["results"]:
         scan_state["results"].sort(key=lambda x: (0 if x.get("order_kind") == "MARKET" else 1, -max([c.get("priority",0) for c in x.get("setup_candidates",[])] or [0])))
         for setup in scan_state["results"]:
@@ -1326,4 +1373,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.7.0 · M30 VOLUME PROFILE · H4/H1 BIAS · M15/M5 CONFIRMATION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.7.1 · GRADED STRATEGY ENGINES · M30 VOLUME PROFILE · H4/H1 BIAS · M15/M5 CONFIRMATION</div>', unsafe_allow_html=True)
