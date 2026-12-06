@@ -790,6 +790,11 @@ def analyze_market(symbol, market, hub, settings):
             "breakout":bool(breakout_side)},
         "engine_status":engine_status, "early_watch":early_watch, "pre_entry":pre_entry,
         "fast_opportunity":fast_opportunity,
+        "m5_monitor": [
+            {"time": str(idx), "high": float(row.high), "low": float(row.low), "close": float(row.close)}
+            for idx, row in m5.tail(120).iterrows()
+        ],
+        "fast_trigger_time": str(signal_candle.name),
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
@@ -882,6 +887,137 @@ load_dotenv()
 st.set_page_config(page_title="BLACK PYRAMID", page_icon="▲", layout="wide", initial_sidebar_state="expanded")
 apply_theme()
 
+# ===================== CONTINUOUS SCANNER + OUTCOME TRACKER =====================
+
+def _record_fast_result(scan_result, history, tracker):
+    fast = scan_result.get("fast_opportunity") or {}
+    if fast.get("status") != "CONFIRMED FAST SETUP":
+        return
+    trigger_time = scan_result.get("fast_trigger_time") or scan_result.get("analysis_time")
+    key = f"{scan_result.get('symbol')}|{fast.get('side')}|{trigger_time}"
+    if any(x.get("key") == key for x in tracker):
+        return
+    tracker.append({
+        "key": key, "symbol": scan_result.get("symbol"), "side": fast.get("side"),
+        "grade": fast.get("grade"), "signal_time": trigger_time,
+        "logged_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "entry": float(fast["entry"]), "sl": float(fast["sl"]),
+        "tp1": float(fast["tp1"]), "tp2": float(fast["tp2"]),
+        "status": "ACTIVE", "last_bar_time": trigger_time, "notes": "Closed M5 trigger; analytical only"
+    })
+    if len(tracker) > 500:
+        del tracker[:-500]
+    history.insert(0, {
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "symbol": scan_result.get("symbol"), "side": fast.get("side"),
+        "grade": fast.get("grade"), "entry": float(fast["entry"]),
+        "sl": float(fast["sl"]), "tp1": float(fast["tp1"]), "tp2": float(fast["tp2"]),
+        "event": "NEW FAST SETUP"
+    })
+    del history[500:]
+
+
+def _update_fast_tracker(scan_result, tracker, history):
+    symbol = scan_result.get("symbol")
+    bars = scan_result.get("m5_monitor") or []
+    for trade in tracker:
+        if trade.get("symbol") != symbol or trade.get("status") not in ("ACTIVE", "TP1 HIT"):
+            continue
+        side = trade.get("side")
+        for bar in bars:
+            bar_time = bar.get("time")
+            if not bar_time or (trade.get("last_bar_time") and str(bar_time) <= str(trade["last_bar_time"])):
+                continue
+            high, low = float(bar["high"]), float(bar["low"])
+            if side == "BUY":
+                hit_sl = low <= trade["sl"]
+                hit_tp1 = high >= trade["tp1"]
+                hit_tp2 = high >= trade["tp2"]
+            else:
+                hit_sl = high >= trade["sl"]
+                hit_tp1 = low <= trade["tp1"]
+                hit_tp2 = low <= trade["tp2"]
+            # If SL and target are both inside one 5m candle, OHLC cannot reveal sequence.
+            if trade["status"] == "ACTIVE" and hit_sl and (hit_tp1 or hit_tp2):
+                trade["status"] = "AMBIGUOUS · SL & TP IN SAME CANDLE"
+                trade["notes"] = "Intrabar order unknown from OHLC; counted separately, not as a win."
+            elif trade["status"] == "ACTIVE" and hit_sl:
+                trade["status"] = "SL HIT"
+                trade["notes"] = "Stop level reached on a completed/observed M5 candle."
+            elif trade["status"] == "ACTIVE" and hit_tp2:
+                trade["status"] = "TP2 HIT"
+                trade["notes"] = "TP1 and TP2 levels reached."
+            elif trade["status"] == "ACTIVE" and hit_tp1:
+                trade["status"] = "TP1 HIT"
+                trade["notes"] = "First target reached; tracking continues for TP2 or SL."
+            elif trade["status"] == "TP1 HIT" and hit_sl and hit_tp2:
+                trade["status"] = "AMBIGUOUS · TP2 & SL IN SAME CANDLE"
+                trade["notes"] = "Intrabar order unknown after TP1; review separately."
+            elif trade["status"] == "TP1 HIT" and hit_sl:
+                trade["status"] = "TP1 HIT → SL"
+                trade["notes"] = "TP1 was reached before a later stop touch."
+            elif trade["status"] == "TP1 HIT" and hit_tp2:
+                trade["status"] = "TP2 HIT"
+                trade["notes"] = "Second target reached after TP1."
+            trade["last_bar_time"] = bar_time
+            if trade["status"] not in ("ACTIVE", "TP1 HIT"):
+                history.insert(0, {
+                    "time": str(bar_time), "symbol": trade["symbol"], "side": side,
+                    "grade": trade.get("grade"), "entry": trade["entry"], "sl": trade["sl"],
+                    "tp1": trade["tp1"], "tp2": trade["tp2"], "event": trade["status"]
+                })
+                break
+
+
+def _run_continuous_market_scan(hub, settings, symbols=None):
+    symbols = symbols or list(MARKETS.keys())
+    tracker = st.session_state.fast_trade_tracker
+    history = st.session_state.opportunity_history
+    errors, qualified, fast_count = [], [], 0
+    progress = st.progress(0, text="Continuous scan starting...")
+    status_line = st.empty()
+    for index, scan_symbol in enumerate(symbols, start=1):
+        status_line.caption(f"Monitoring {scan_symbol} ({index}/{len(symbols)})")
+        try:
+            scan_result = analyze_market(scan_symbol, MARKETS[scan_symbol], hub, settings)
+            _update_fast_tracker(scan_result, tracker, history)
+            _record_fast_result(scan_result, history, tracker)
+            fast = scan_result.get("fast_opportunity") or {}
+            if fast.get("status") == "CONFIRMED FAST SETUP":
+                fast_count += 1
+            market_plan = scan_result.get("market_order")
+            pending_plan = scan_result.get("pending_order")
+            if market_plan and market_plan.get("side") in ("BUY", "SELL"):
+                item = dict(scan_result); item["scan_order"] = market_plan
+                item["order_kind"] = "MARKET"; item["side"] = market_plan["side"]
+                qualified.append(item)
+            elif pending_plan and pending_plan.get("side") in ("BUY", "SELL"):
+                item = dict(scan_result); item["scan_order"] = pending_plan
+                item["order_kind"] = "PENDING STOP"; item["side"] = pending_plan["side"]
+                qualified.append(item)
+        except Exception as exc:
+            errors.append(f"{scan_symbol}: {str(exc)[:160]}")
+        progress.progress(index / max(1, len(symbols)), text=f"Scanned {index}/{len(symbols)} markets")
+    progress.empty(); status_line.empty()
+    scan_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    st.session_state.qualified_trade_scan = {
+        "results": qualified, "errors": errors, "scanned": len(symbols), "time": scan_time
+    }
+    st.session_state.last_continuous_scan = scan_time
+    st.session_state.last_scan_fast_count = fast_count
+
+
+@st.fragment(run_every=300)
+def _continuous_scan_fragment():
+    if st.session_state.get("continuous_scan_enabled", False):
+        last = st.session_state.get("last_continuous_scan")
+        # Fragment starts immediately, then repeats on its 5-minute schedule.
+        with st.container(border=True):
+            st.markdown("#### CONTINUOUS MARKET SCANNER")
+            st.caption("Automatic scan is active · all supported symbols · every 5 minutes while this app session stays active.")
+            _run_continuous_market_scan(st.session_state.data_hub, st.session_state.settings)
+
+
 if "settings" not in st.session_state:
     st.session_state.settings = DEFAULT_SETTINGS.copy()
 if "last_analysis" not in st.session_state:
@@ -890,6 +1026,16 @@ if "qualified_trade_scan" not in st.session_state:
     st.session_state.qualified_trade_scan = None
 if "data_hub" not in st.session_state:
     st.session_state.data_hub = MarketDataHub()
+if "continuous_scan_enabled" not in st.session_state:
+    st.session_state.continuous_scan_enabled = False
+if "fast_trade_tracker" not in st.session_state:
+    st.session_state.fast_trade_tracker = []
+if "opportunity_history" not in st.session_state:
+    st.session_state.opportunity_history = []
+if "last_continuous_scan" not in st.session_state:
+    st.session_state.last_continuous_scan = None
+if "last_scan_fast_count" not in st.session_state:
+    st.session_state.last_scan_fast_count = 0
 
 st.markdown("""
 <div class="bp-header">
@@ -912,7 +1058,14 @@ with st.sidebar:
     run = st.button("▶ RUN FULL ANALYSIS", type="primary", use_container_width=True)
     scan = st.button("🔎 SCAN QUALIFIED TRADES", use_container_width=True)
     check = st.button("CHECK DATA CONNECTIONS", use_container_width=True)
-    st.caption("Full analysis runs on the selected symbol; the scan checks every supported market. No automatic order execution.")
+    st.divider()
+    st.markdown("### CONTINUOUS MONITORING")
+    st.session_state.continuous_scan_enabled = st.toggle(
+        "Enable automatic market scanner", value=st.session_state.continuous_scan_enabled,
+        help="Scans all supported symbols every 5 minutes while the app session remains active."
+    )
+    st.caption("The scanner pauses when the app session is closed or suspended. No broker orders are sent.")
+    st.caption("Full analysis runs on the selected symbol; manual/automatic scans check all supported markets.")
 
 st.markdown("### MARKET OVERVIEW")
 now_local = datetime.now(ZoneInfo("Africa/Cairo"))
@@ -938,43 +1091,12 @@ if run:
         st.session_state.last_analysis = result
 
 if scan:
-    scan_symbols = list(MARKETS.keys())
-    qualified = []
-    scan_errors = []
-    progress = st.progress(0, text="Starting market-wide scan...")
-    status_line = st.empty()
-    for index, scan_symbol in enumerate(scan_symbols, start=1):
-        status_line.caption(f"Scanning {scan_symbol} ({index}/{len(scan_symbols)})")
-        try:
-            scan_result = analyze_market(
-                scan_symbol, MARKETS[scan_symbol], hub, st.session_state.settings
-            )
-            # Show both fully confirmed market plans and valid conditional pending plans.
-            market_plan = scan_result.get("market_order")
-            pending_plan = scan_result.get("pending_order")
-            if market_plan and market_plan.get("side") in ("BUY", "SELL"):
-                item = dict(scan_result)
-                item["scan_order"] = market_plan
-                item["order_kind"] = "MARKET"
-                item["side"] = market_plan["side"]
-                qualified.append(item)
-            elif pending_plan and pending_plan.get("side") in ("BUY", "SELL"):
-                item = dict(scan_result)
-                item["scan_order"] = pending_plan
-                item["order_kind"] = "PENDING STOP"
-                item["side"] = pending_plan["side"]
-                qualified.append(item)
-        except Exception as exc:
-            scan_errors.append(f"{scan_symbol}: {str(exc)[:160]}")
-        progress.progress(index / len(scan_symbols), text=f"Scanned {index}/{len(scan_symbols)} markets")
-    progress.empty()
-    status_line.empty()
-    st.session_state.qualified_trade_scan = {
-        "results": qualified,
-        "errors": scan_errors,
-        "scanned": len(scan_symbols),
-        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-    }
+    with st.spinner("Scanning all supported markets and updating the opportunity tracker..."):
+        _run_continuous_market_scan(hub, st.session_state.settings)
+
+if st.session_state.continuous_scan_enabled:
+    _continuous_scan_fragment()
+
 
 # Market-wide qualified setups are kept visible until the next scan.
 scan_state = st.session_state.qualified_trade_scan
@@ -1009,6 +1131,39 @@ if scan_state is not None:
             for error in scan_state["errors"]:
                 st.caption(error)
 
+
+# Fast opportunity journal and outcome monitor
+st.markdown("### MISSED OPPORTUNITIES · FAST TRADE TRACKER")
+st.caption(
+    f"Last automatic scan: {st.session_state.last_continuous_scan or 'Not started'} · "
+    f"Tracked setups: {len(st.session_state.fast_trade_tracker)} · "
+    "Outcome checks use observed M5 candle high/low; same-candle SL/TP collisions are marked ambiguous."
+)
+if st.session_state.fast_trade_tracker:
+    tracker_rows = []
+    for t in reversed(st.session_state.fast_trade_tracker[-100:]):
+        tracker_rows.append({
+            "Symbol": t["symbol"], "Side": t["side"], "Grade": t.get("grade"),
+            "Signal time": t["signal_time"], "Entry": t["entry"], "SL": t["sl"],
+            "TP1": t["tp1"], "TP2": t["tp2"], "Outcome": t["status"]
+        })
+    st.dataframe(pd.DataFrame(tracker_rows), use_container_width=True, hide_index=True)
+    active_count = sum(t["status"] in ("ACTIVE", "TP1 HIT") for t in st.session_state.fast_trade_tracker)
+    tp2_count = sum(t["status"] == "TP2 HIT" for t in st.session_state.fast_trade_tracker)
+    sl_count = sum(t["status"] == "SL HIT" for t in st.session_state.fast_trade_tracker)
+    ambiguous_count = sum("AMBIGUOUS" in t["status"] for t in st.session_state.fast_trade_tracker)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("ACTIVE / TP1", active_count)
+    m2.metric("TP2 HIT", tp2_count)
+    m3.metric("SL HIT", sl_count)
+    m4.metric("AMBIGUOUS", ambiguous_count)
+else:
+    st.info("No fast setups have been logged yet. Enable the automatic scanner or run SCAN QUALIFIED TRADES.")
+if st.session_state.opportunity_history:
+    with st.expander("Opportunity event history"):
+        st.dataframe(pd.DataFrame(st.session_state.opportunity_history[:200]), use_container_width=True, hide_index=True)
+        csv_bytes = pd.DataFrame(st.session_state.opportunity_history).to_csv(index=False).encode("utf-8")
+        st.download_button("Download opportunity history CSV", csv_bytes, "black_pyramid_opportunity_history.csv", "text/csv")
 
 result = st.session_state.last_analysis
 if result is not None and result.get("symbol") != symbol:
@@ -1144,4 +1299,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.4.0 · FAST QUALITY FILTER · PRE-ENTRY · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.5.0 · CONTINUOUS SCANNER · OPPORTUNITY TRACKER</div>', unsafe_allow_html=True)
