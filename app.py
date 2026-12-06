@@ -636,15 +636,15 @@ def analyze_market(symbol, market, hub, settings):
                 "location_caution":False, "order_created":False
             }
 
-    # FAST OPPORTUNITY ENGINE v1.4: stricter counter-trend validation.
-    # A closed M5 trigger alone is not enough when H4/H1 oppose the trade.
+    # FAST OPPORTUNITY ENGINE v1.5: separate counter-trend reversal from
+    # local momentum continuation. All triggers use the last fully closed M5 candle.
     fast_opportunity = {
         "status": "WAITING", "side": None, "entry": None, "sl": None,
         "tp1": None, "tp2": None, "rr": None, "grade": None,
-        "current_price": float(price), "distance_atr": None,
+        "setup_type": None, "current_price": float(price), "distance_atr": None,
         "htf_context": f"H4={h4b}; H1={h1b}",
-        "reason": "Waiting for a fresh closed M5 trigger with M15 and higher-timeframe validation.",
-        "timeframe": "M5 trigger · M15 confirmation · H4/H1 context", "order_created": False
+        "reason": "Waiting for a fresh closed M5 trigger with M15 confirmation and classified H4/H1 context.",
+        "timeframe": "M5 trigger · M15 structure/retest · H4/H1 context", "order_created": False
     }
     fast_break_buy, fast_break_buy_level = recent_break(m5, "BUY", bars=3, window=8)
     fast_break_sell, fast_break_sell_level = recent_break(m5, "SELL", bars=3, window=8)
@@ -662,13 +662,10 @@ def analyze_market(symbol, market, hub, settings):
         h4_opposed = h4b == opposite_bias
         h1_opposed = h1b == opposite_bias
         countertrend = h4_opposed or h1_opposed
-        aligned_trend = h4_aligned and h1b in (side_bias, "NEUTRAL")
-
-        # Counter-trend setups require a complete reversal sequence, not merely
-        # two bullish/bearish lower-timeframe labels.
         side_sweep = sweep_bull if fast_side == "BUY" else sweep_bear
         side_mss = bull_mss if fast_side == "BUY" else bear_mss
         side_m15_break = m15_bull_break if fast_side == "BUY" else m15_bear_break
+        side_m5_break = fast_break_buy if fast_side == "BUY" else fast_break_sell
         side_displacement = bullish_displacement if fast_side == "BUY" else bearish_displacement
         side_poi = bull_pullback_zone if fast_side == "BUY" else bear_pullback_zone
         poi_mid = ((float(side_poi["low"]) + float(side_poi["high"])) / 2) if side_poi else None
@@ -677,8 +674,27 @@ def analyze_market(symbol, market, hub, settings):
         poi_retested = bool(poi_overlap and poi_mid is not None and
                             ((fast_side == "BUY" and float(signal_candle.close) > poi_mid) or
                              (fast_side == "SELL" and float(signal_candle.close) < poi_mid)))
+
+        # Two distinct counter-trend paths:
+        # 1) Reversal: sweep + MSS + M15 break + displacement + POI retest.
         reversal_confirmed = bool(side_sweep and side_mss and side_m15_break and
                                   side_displacement and poi_retested)
+        # 2) Local momentum continuation: H1 and M15 agree, with M15 BOS,
+        # M5 BOS/displacement and a successful directional POI retest. H4 may lag.
+        momentum_continuation = bool(
+            h4_opposed and h1_aligned and m15_bias == side_bias and
+            side_m15_break and (side_m5_break or side_displacement) and
+            side_displacement and poi_retested
+        )
+        fully_aligned = bool(h4_aligned and h1_aligned and m15_bias == side_bias)
+        if fully_aligned:
+            fast_setup_type = "ALIGNED MOMENTUM CONTINUATION"
+        elif momentum_continuation:
+            fast_setup_type = "COUNTER-TREND MOMENTUM CONTINUATION"
+        elif reversal_confirmed:
+            fast_setup_type = "COUNTER-TREND REVERSAL"
+        else:
+            fast_setup_type = None
 
         fast_entry = float(signal_candle.close)
         fast_recent = m5.iloc[-7:-1]
@@ -688,47 +704,48 @@ def analyze_market(symbol, market, hub, settings):
         fast_risk = (fast_entry - fast_sl) if fast_side == "BUY" else (fast_sl - fast_entry)
         chase_distance = abs(float(price) - fast_entry)
         distance_atr = chase_distance / float(atr_probe_value) if atr_probe_value and atr_probe_value > 0 else None
-        # A trigger is considered stale/chased beyond 0.35 ATR from its entry.
         fresh_price = bool(distance_atr is not None and distance_atr <= 0.35)
         risk_valid = bool(atr_probe_value and atr_probe_value > 0 and fast_risk > 0 and
                           fast_risk <= atr_probe_value * 1.80)
 
-        # Counter-trend is only eligible after sweep + MSS + M15 break + displacement
-        # and an actual POI retest. Otherwise downgrade to WAITING, never CONFIRMED.
-        if countertrend and not reversal_confirmed:
+        if countertrend and not (momentum_continuation or reversal_confirmed):
             fast_opportunity.update({
-                "status": "WAITING FOR REVERSAL CONFIRMATION", "side": fast_side,
+                "status": "WAITING FOR REVERSAL / RETEST", "side": fast_side,
                 "distance_atr": distance_atr,
-                "reason": (f"Counter-trend {fast_side}: H4={h4b}, H1={h1b}. Requires same-side liquidity sweep, "
-                           "MSS/CHoCH, M15 structure break, displacement and POI retest before confirmation."),
+                "reason": (f"Counter-trend {fast_side}: H4={h4b}, H1={h1b}. To qualify, either complete a reversal "
+                           "(sweep + MSS/CHoCH + M15 break + displacement + POI retest), or a local momentum continuation "
+                           "(H1/M15 aligned + M15 BOS + M5 break/displacement + POI retest)."),
             })
         elif not fresh_price:
             fast_opportunity.update({
                 "status": "SETUP EXPIRED / CHASED", "side": fast_side,
-                "distance_atr": distance_atr,
+                "distance_atr": distance_atr, "setup_type": fast_setup_type,
                 "reason": "Current price is more than 0.35 ATR from the closed-candle trigger. Do not chase; wait for a new trigger or retest.",
             })
         elif not risk_valid:
             fast_opportunity.update({
                 "status": "WAITING FOR VALID RISK", "side": fast_side,
-                "distance_atr": distance_atr,
+                "distance_atr": distance_atr, "setup_type": fast_setup_type,
                 "reason": "M5/M15 trigger exists, but ATR or structural stop distance is invalid.",
             })
         else:
             fast_tp1 = fast_entry + fast_risk if fast_side == "BUY" else fast_entry - fast_risk
             fast_tp2 = fast_entry + fast_risk * 1.5 if fast_side == "BUY" else fast_entry - fast_risk * 1.5
-            grade = "A" if aligned_trend else "B"
-            if countertrend:
-                grade = "B"  # only possible after the strict reversal sequence above
+            grade = "A" if fully_aligned else "B"
+            if momentum_continuation:
+                reason_text = "B-grade local momentum continuation: H1/M15 agree and M15 BOS + M5 displacement + POI retest confirm; H4 has not yet turned."
+            elif reversal_confirmed and countertrend:
+                reason_text = "B-grade counter-trend reversal: sweep, MSS/CHoCH, M15 break, displacement and POI retest confirmed."
+            else:
+                reason_text = "A-grade aligned momentum: H4/H1/M15 and closed M5 trigger agree."
             fast_opportunity = {
                 "status": "CONFIRMED FAST SETUP", "side": fast_side,
                 "entry": fast_entry, "sl": fast_sl, "tp1": fast_tp1,
                 "tp2": fast_tp2, "rr": 1.5, "grade": grade,
+                "setup_type": fast_setup_type or "ALIGNED MOMENTUM CONTINUATION",
                 "current_price": float(price), "distance_atr": distance_atr,
-                "htf_context": f"H4={h4b}; H1={h1b}",
-                "reason": ("A-grade: M5/M15 trigger aligned with H4/H1 context." if grade == "A"
-                           else "B-grade: valid fast trigger with neutral/qualified reversal context."),
-                "timeframe": "M5 trigger · M15 confirmation · H4/H1 context", "order_created": False
+                "htf_context": f"H4={h4b}; H1={h1b}", "reason": reason_text,
+                "timeframe": "M5 trigger · M15 structure/retest · H4/H1 context", "order_created": False
             }
     elif m5_bias in ("BULLISH", "BEARISH") and m15_bias != m5_bias:
         fast_opportunity["reason"] = f"M5/M15 conflict: M5={m5_bias}, M15={m15_bias}; no confirmed fast setup."
@@ -899,7 +916,7 @@ def _record_fast_result(scan_result, history, tracker):
         return
     tracker.append({
         "key": key, "symbol": scan_result.get("symbol"), "side": fast.get("side"),
-        "grade": fast.get("grade"), "signal_time": trigger_time,
+        "grade": fast.get("grade"), "setup_type": fast.get("setup_type"), "signal_time": trigger_time,
         "logged_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "entry": float(fast["entry"]), "sl": float(fast["sl"]),
         "tp1": float(fast["tp1"]), "tp2": float(fast["tp2"]),
@@ -910,7 +927,7 @@ def _record_fast_result(scan_result, history, tracker):
     history.insert(0, {
         "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "symbol": scan_result.get("symbol"), "side": fast.get("side"),
-        "grade": fast.get("grade"), "entry": float(fast["entry"]),
+        "grade": fast.get("grade"), "setup_type": fast.get("setup_type"), "entry": float(fast["entry"]),
         "sl": float(fast["sl"]), "tp1": float(fast["tp1"]), "tp2": float(fast["tp2"]),
         "event": "NEW FAST SETUP"
     })
@@ -1143,7 +1160,7 @@ if st.session_state.fast_trade_tracker:
     tracker_rows = []
     for t in reversed(st.session_state.fast_trade_tracker[-100:]):
         tracker_rows.append({
-            "Symbol": t["symbol"], "Side": t["side"], "Grade": t.get("grade"),
+            "Symbol": t["symbol"], "Side": t["side"], "Setup type": t.get("setup_type"), "Grade": t.get("grade"),
             "Signal time": t["signal_time"], "Entry": t["entry"], "SL": t["sl"],
             "TP1": t["tp1"], "TP2": t["tp2"], "Outcome": t["status"]
         })
@@ -1258,11 +1275,11 @@ else:
         st.markdown(f'<div class="bp-card" style="border-color:{fast_color};"><div style="font-size:11px;color:#aaa;letter-spacing:1px;">{fast_side} · M5 SCALP</div><div style="font-size:17px;color:{fast_color};font-weight:800;margin:8px 0;">{fast_status}</div><small>{fast.get("timeframe", "M5 trigger · M15 context")}</small></div>', unsafe_allow_html=True)
     with fast_cols[1]:
         if fast_status == "CONFIRMED FAST SETUP":
-            st.markdown(f'<div class="bp-card"><b>GRADE</b> {fast.get("grade", "—")} &nbsp; <b>ENTRY</b> {fast["entry"]:.5f} &nbsp; <b>SL</b> {fast["sl"]:.5f}<br><b>TP1</b> {fast["tp1"]:.5f} &nbsp; <b>TP2</b> {fast["tp2"]:.5f}<br><b>CURRENT</b> {fast.get("current_price", float("nan")):.5f} &nbsp; <b>ENTRY GAP</b> {fast.get("distance_atr", float("nan")):.2f} ATR<br><small>Planned reward/risk: 1:{fast.get("rr", 1.5):.1f} · {fast.get("htf_context", "")} · Closed-candle trigger · No order is sent</small></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="bp-card"><b>TYPE</b> {fast.get("setup_type", "—")} &nbsp; <b>GRADE</b> {fast.get("grade", "—")} &nbsp; <b>ENTRY</b> {fast["entry"]:.5f} &nbsp; <b>SL</b> {fast["sl"]:.5f}<br><b>TP1</b> {fast["tp1"]:.5f} &nbsp; <b>TP2</b> {fast["tp2"]:.5f}<br><b>CURRENT</b> {fast.get("current_price", float("nan")):.5f} &nbsp; <b>ENTRY GAP</b> {fast.get("distance_atr", float("nan")):.2f} ATR<br><small>Planned reward/risk: 1:{fast.get("rr", 1.5):.1f} · {fast.get("htf_context", "")} · Closed-candle trigger · No order is sent</small></div>', unsafe_allow_html=True)
             st.caption(fast.get("reason", ""))
         else:
             st.info(fast.get("reason", "No fast opportunity currently meets the conditions."))
-    st.caption("FAST v1.4: M5/M15 must agree; counter-trend signals require sweep + MSS/CHoCH + M15 break + displacement + POI retest. Triggers more than 0.35 ATR from current price expire. Analytical only; no broker orders are sent.")
+    st.caption("FAST v1.5: Separate aligned momentum, counter-trend momentum continuation (H1/M15 + BOS + displacement + POI retest), and strict counter-trend reversal (sweep + MSS/CHoCH + M15 break + displacement + POI retest). Triggers more than 0.35 ATR from current price expire. Analytical only; no broker orders are sent.")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -1299,4 +1316,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.5.0 · CONTINUOUS SCANNER · OPPORTUNITY TRACKER</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.6.0 · CONTINUOUS SCANNER · OPPORTUNITY TRACKER</div>', unsafe_allow_html=True)
