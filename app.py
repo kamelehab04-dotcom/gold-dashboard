@@ -245,7 +245,7 @@ def _fvg_ob(df):
 def _volume_profile(df, lookback=150):
     """Approximate volume-at-price profile from candle typical prices and volume."""
     x = df.tail(lookback).copy()
-    empty = {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0}
+    empty = {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0,"bars":0,"total_volume":0.0}
     if x.empty:
         return empty
     x["volume"] = pd.to_numeric(x.volume, errors="coerce").fillna(0).clip(lower=0)
@@ -283,7 +283,7 @@ def _volume_profile(df, lookback=150):
     hvn_idx = max(peaks, key=lambda i: vol[i]) if peaks else poc_idx
     return {"POC":float(centers[poc_idx]), "VAH":float(edges[right+1]),
             "VAL":float(edges[left]), "HVN":float(centers[hvn_idx]),
-            "coverage":float(accumulated/total)}
+            "coverage":float(accumulated/total), "bars":int(len(x)), "total_volume":total}
 
 def _session(market_class):
     now = datetime.now(timezone.utc)
@@ -363,10 +363,26 @@ def analyze_market(symbol, market, hub, settings):
     add("Liquidity sweep", sweep_bull or sweep_bear, "Bullish sweep detected" if sweep_bull else "Bearish sweep detected" if sweep_bear else "No confirmed sweep on M15/M5")
     fvg, ob = _fvg_ob(h1)
     add("Institutional POI", bool(fvg or ob), f"FVG: {fvg['type'] if fvg else 'N/A'}; OB: {ob['type'] if ob else 'N/A'}")
-    vp = _volume_profile(m30, settings.get("vp_lookback",150)) if m30 is not None else {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0}
+    vp = _volume_profile(m30, settings.get("vp_lookback",150)) if m30 is not None else {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0,"bars":0,"total_volume":0.0}
     vp["timeframe"] = "M30"
     vp_ok = vp["POC"] is not None
     add("Volume Profile", vp_ok, f"M30 POC={vp['POC']:.5f}; VAH={vp['VAH']:.5f}; VAL={vp['VAL']:.5f}; value area={vp.get('coverage',0):.0%}" if vp_ok else "M30 volume unavailable; VP is informational and will not block a valid setup", warning=True)
+
+    # Independent volume profiles for each decision timeframe. Each profile uses
+    # its own candles and volume; it is informational/confluence, never a hard gate.
+    multi_vp = {}
+    for vp_tf in ("H4", "H1", "M15", "M5"):
+        vp_frame = frames.get(vp_tf)
+        profile = _volume_profile(vp_frame, settings.get("vp_lookback",150)) if vp_frame is not None else {"POC":None,"VAH":None,"VAL":None,"HVN":None,"coverage":0,"bars":0,"total_volume":0.0}
+        last_px = float(vp_frame.close.iloc[-1]) if vp_frame is not None and not vp_frame.empty else None
+        if profile.get("POC") is None or last_px is None:
+            location = "UNAVAILABLE"
+            poc_distance = None
+        else:
+            location = "ABOVE VAH" if last_px > profile["VAH"] else "BELOW VAL" if last_px < profile["VAL"] else "INSIDE VALUE AREA"
+            poc_distance = ((last_px - profile["POC"]) / profile["POC"] * 100.0) if profile["POC"] else None
+        profile.update({"timeframe":vp_tf,"current_price":last_px,"location":location,"poc_distance_pct":poc_distance})
+        multi_vp[vp_tf] = profile
 
     # Dealing range based on last 80 H4 candles.
     dr = h4.tail(80)
@@ -833,7 +849,7 @@ def analyze_market(symbol, market, hub, settings):
         "symbol":symbol,"status":status,"side":side,"reason":reason,"current_price":price,"entry":entry if side!="WAIT" else None,
         "sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,
         "market_order":market_order,"pending_order":pending_order,
-        "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
+        "timeframes":tf_info,"volume_profile":vp,"multi_timeframe_volume_profile":multi_vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,
         "setup_grade":("A" if passed_hard and htf_grade == "A" and m15_bias == m5_bias == directional else
@@ -859,7 +875,7 @@ def _empty_result(symbol, metas, errors, tf_info, checklist):
             "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
             "market_order":None,"pending_order":None,"pre_entry":None,"early_watch":None,
             "fast_opportunity":{"status":"UNAVAILABLE","side":None,"reason":"Required market data is incomplete.","order_created":False},
-            "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
+            "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},"multi_timeframe_volume_profile":{},
             "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
 
@@ -1361,6 +1377,23 @@ else:
             val = vp.get(key)
             st.metric(key, f"{val:.5f}" if isinstance(val, (float, int)) else "Unavailable")
         st.markdown("</div>", unsafe_allow_html=True)
+    st.markdown("### MULTI-TIMEFRAME VOLUME PROFILE · H4 / H1 / M15 / M5")
+    st.caption("كل فريم له Volume Profile مستقل محسوب من شموعه وحجمه الخاص. POC = أعلى منطقة تداول بالحجم، VAH/VAL = حدود منطقة القيمة، HVN = عقدة حجم مرتفع. الحساب تقريبي من حجم الشموع وليس بيانات Level-2 أو Tick-by-Tick.")
+    mtvp = result.get("multi_timeframe_volume_profile", {})
+    vp_cols = st.columns(4)
+    for col, vp_tf in zip(vp_cols, ["H4", "H1", "M15", "M5"]):
+        item = mtvp.get(vp_tf, {})
+        with col:
+            if item.get("POC") is None:
+                st.markdown(f'<div class="bp-card"><div class="bp-muted">{vp_tf} VOLUME PROFILE</div><h4>UNAVAILABLE</h4><small>حجم التداول غير متاح أو غير كافٍ لهذا الفريم.</small></div>', unsafe_allow_html=True)
+            else:
+                st.markdown(f'<div class="bp-card"><div class="bp-muted">{vp_tf} VOLUME PROFILE</div><h4>{item.get("location", "N/A")}</h4><small>{item.get("bars", 0)} candles · Value Area {item.get("coverage", 0):.0%}</small></div>', unsafe_allow_html=True)
+                st.metric("POC", f'{item["POC"]:.5f}')
+                st.metric("VAH / VAL", f'{item["VAH"]:.5f} / {item["VAL"]:.5f}')
+                st.metric("HVN", f'{item["HVN"]:.5f}')
+                if item.get("current_price") is not None:
+                    st.caption(f'Price: {item["current_price"]:.5f} · POC distance: {item.get("poc_distance_pct", 0):+.2f}%')
+    st.caption("ملاحظة: في أسواق الفوركس قد يكون الحجم Tick Volume حسب مزود البيانات. هذه المستويات للمقارنة والسياق، ولا تنشئ دخولًا أو تمنع صفقة بمفردها.")
     st.markdown("### SOP CHECKLIST")
     st.caption("PASS = all checks passed · PARTIAL = some checks passed or an informational dependency is unavailable · FAIL = mandatory checks are missing")
     for item in result.get("checklist", []):
@@ -1375,4 +1408,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.7.1 · GRADED STRATEGY ENGINES · M30 VOLUME PROFILE · H4/H1 BIAS · M15/M5 CONFIRMATION</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.7.2 · GRADED STRATEGY ENGINES · MULTI-TF VOLUME PROFILE · H4/H1 BIAS · M15/M5 CONFIRMATION</div>', unsafe_allow_html=True)
