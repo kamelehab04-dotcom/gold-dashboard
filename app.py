@@ -293,111 +293,6 @@ def _session(market_class):
     if 0 <= h < 7: return "ASIA"
     return "LOW-LIQUIDITY / TRANSITION"
 
-def _opportunity_hunter(frames, tf_info, atr_period=14):
-    """Independent setup engines. Confirmed entries require engine-specific evidence."""
-    out = []
-    needed = {"H4", "H1", "M15", "M5"}
-    if not needed.issubset(frames):
-        return out
-    h4, h1, m15, m5 = (frames[k] for k in ("H4", "H1", "M15", "M5"))
-    price = float(m5.close.iloc[-1])
-    atr_s = _atr(m5, atr_period)
-    atr = float(atr_s.iloc[-1]) if len(atr_s) and pd.notna(atr_s.iloc[-1]) else None
-    if not atr or atr <= 0 or not np.isfinite(atr):
-        return out
-    h4b, h1b = tf_info["H4"]["bias"], tf_info["H1"]["bias"]
-    m15b, m5b = tf_info["M15"]["bias"], tf_info["M5"]["bias"]
-    aligned = h4b == h1b and h4b in ("BULLISH", "BEARISH")
-    prev, cur = m5.iloc[-2], m5.iloc[-1]
-    bull_engulf = bool(cur.close > cur.open and prev.close < prev.open and cur.close >= prev.open and cur.open <= prev.close)
-    bear_engulf = bool(cur.close < cur.open and prev.close > prev.open and cur.close <= prev.open and cur.open >= prev.close)
-    body = abs(float(cur.close-cur.open))
-    bull_mss = bool(cur.close > m5.tail(19).iloc[:-1].high.max() and cur.close > cur.open)
-    bear_mss = bool(cur.close < m5.tail(19).iloc[:-1].low.min() and cur.close < cur.open)
-    liq15, liq5 = _liquidity(m15), _liquidity(m5)
-    bull_sweep = liq15["bullish_sweep"] or liq5["bullish_sweep"]
-    bear_sweep = liq15["bearish_sweep"] or liq5["bearish_sweep"]
-    ema20 = float(m5.close.ewm(span=20, adjust=False).mean().iloc[-1])
-    near_ema = abs(price-ema20) <= 0.65*atr
-    vol = pd.to_numeric(m5.volume, errors="coerce").fillna(0)
-    vol_avg = float(vol.tail(21).iloc[:-1].mean()) if len(vol) > 21 else 0.0
-    vol_ok = vol_avg <= 0 or float(vol.iloc[-1]) >= 1.10*vol_avg
-    recent = m5.tail(24)
-
-    def add(name, side, score, checks, trigger, stop_extreme):
-        score = int(max(0, min(100, round(score))))
-        # A setup is actionable only when its own trigger, confirmation and risk checks pass.
-        confirmed = bool(trigger and atr > 0 and stop_extreme is not None)
-        entry = price if confirmed else None
-        sl = None
-        tp = [None, None, None]
-        if confirmed:
-            pad = atr * 0.20
-            sl = float(stop_extreme-pad) if side == "BUY" else float(stop_extreme+pad)
-            risk = abs(entry-sl)
-            valid = risk > 0 and ((entry-sl)>0 if side == "BUY" else (sl-entry)>0)
-            if not valid:
-                confirmed, entry, sl = False, None, None
-            else:
-                sign = 1 if side == "BUY" else -1
-                tp = [entry+sign*risk*r for r in (1.0, 2.0, 3.0)]
-        out.append({"strategy":name,"side":side,"score":score,
-                    "status":"CONFIRMED" if confirmed else "WATCH",
-                    "entry":entry,"sl":sl,"tp1":tp[0],"tp2":tp[1],"tp3":tp[2],
-                    "risk_reward":"1:1 / 1:2 / 1:3" if confirmed else "Pending confirmation",
-                    "checks":checks,"trigger":trigger,
-                    "invalidation":"M5 close beyond stop level" if confirmed else "Setup trigger fails or structure invalidates"})
-
-    # 1) Trend continuation: aligned higher timeframes, LTF agreement, EMA pullback and candle confirmation.
-    if aligned:
-        side = "BUY" if h4b == "BULLISH" else "SELL"
-        candle = bull_engulf if side == "BUY" else bear_engulf
-        bias_ok = m15b == side.replace("BUY", "BULLISH").replace("SELL", "BEARISH")
-        pullback = near_ema and ((price >= ema20) if side == "BUY" else (price <= ema20))
-        trig = bias_ok and pullback and candle
-        score = 35 + 20*aligned + 15*bias_ok + 15*pullback + 15*candle
-        add("TREND CONTINUATION", side, score,
-            {"HTF aligned":aligned,"M15 aligned":bias_ok,"EMA20 pullback":pullback,"M5 engulfing":candle},
-            trig, float(recent.low.min()) if side=="BUY" else float(recent.high.max()))
-
-    # 2) Pullback/reversal: require a liquidity sweep and a confirmed M5 structure shift.
-    for side, sweep, mss_ok, candle in (("BUY",bull_sweep,bull_mss,bull_engulf),("SELL",bear_sweep,bear_mss,bear_engulf)):
-        trig = sweep and mss_ok and candle
-        if sweep or mss_ok or candle:
-            score = 25 + 25*sweep + 25*mss_ok + 25*candle
-            add("PULLBACK / REVERSAL", side, score,
-                {"Liquidity sweep":sweep,"M5 structure shift":mss_ok,"M5 engulfing":candle}, trig,
-                float(recent.low.min()) if side=="BUY" else float(recent.high.max()))
-
-    # 3) Sweep reversal: sweep on M15/M5 followed by displacement and engulfing confirmation.
-    for side, sweep, mss_ok, candle in (("BUY",bull_sweep,bull_mss,bull_engulf),("SELL",bear_sweep,bear_mss,bear_engulf)):
-        if sweep:
-            displacement = body >= 0.60*atr
-            trig = sweep and mss_ok and candle and displacement
-            score = 20 + 25*sweep + 20*mss_ok + 20*candle + 15*displacement
-            add("LIQUIDITY SWEEP REVERSAL", side, score,
-                {"Sweep":sweep,"M5 MSS":mss_ok,"Engulfing":candle,"Displacement":displacement}, trig,
-                float(recent.low.min()) if side=="BUY" else float(recent.high.max()))
-
-    # 4) Breakout: close beyond the prior 20-bar range with displacement and volume support.
-    prior = m5.tail(21).iloc[:-1]
-    if len(prior) >= 10:
-        up_break = price > float(prior.high.max())
-        dn_break = price < float(prior.low.min())
-        for side, brk, candle_dir in (("BUY",up_break,cur.close>cur.open),("SELL",dn_break,cur.close<cur.open)):
-            if brk or body >= 0.80*atr:
-                displacement = body >= 0.80*atr
-                trig = brk and displacement and candle_dir and vol_ok
-                score = 20 + 30*brk + 25*displacement + 15*candle_dir + 10*vol_ok
-                add("BREAKOUT", side, score,
-                    {"20-bar break":brk,"Displacement":displacement,"Directional candle":bool(candle_dir),"Volume support":bool(vol_ok)}, trig,
-                    float(recent.low.min()) if side=="BUY" else float(recent.high.max()))
-
-    # Highest score first; confirmed candidates outrank watch-only candidates at equal score.
-    out.sort(key=lambda x:(x["status"]=="CONFIRMED", x["score"]), reverse=True)
-    return out
-
-
 def analyze_market(symbol, market, hub, settings):
     frames, metas, errors = {}, {}, []
     for tf in TIMEFRAMES:
@@ -422,6 +317,25 @@ def analyze_market(symbol, market, hub, settings):
     add("Multi-timeframe data", data_ok, "All five timeframes loaded" if data_ok else "One or more required timeframes are missing")
     if not data_ok:
         return _empty_result(symbol, metas, errors, tf_info, checklist)
+
+    # Reject stale market feeds before evaluating a setup. Crypto needs tighter freshness.
+    now_utc = pd.Timestamp.now(tz="UTC")
+    freshness_limits = {"D1": 48*60, "H4": 12*60, "H1": 180, "M15": 60,
+                        "M5": 20 if market["class"] == "Crypto" else 60}
+    stale_details = []
+    for tf in required:
+        stamp = pd.Timestamp(frames[tf].index[-1])
+        stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+        age_minutes = max(0.0, (now_utc - stamp).total_seconds() / 60.0)
+        if age_minutes > freshness_limits[tf]:
+            stale_details.append(f"{tf} candle is {age_minutes:.0f} min old (limit {freshness_limits[tf]} min)")
+    freshness_ok = not stale_details
+    add("Data freshness", freshness_ok, "All timeframe candles are fresh" if freshness_ok else "Stale feed: " + "; ".join(stale_details))
+    if not freshness_ok:
+        stale_result = _empty_result(symbol, metas, errors + stale_details, tf_info, checklist)
+        stale_result["status"] = "STALE DATA — NO TRADE"
+        stale_result["reason"] = "Market data is too old for a reliable entry; refresh the provider before evaluating a trade."
+        return stale_result
 
     d1, h4, h1, m15, m5 = [frames[t] for t in required]
     d1b, h4b, h1b = tf_info["D1"]["bias"], tf_info["H4"]["bias"], tf_info["H1"]["bias"]
@@ -459,46 +373,188 @@ def analyze_market(symbol, market, hub, settings):
         return bool(len(window) and last.close < window.low.min() and last.close < last.open)
     bull_mss = mss(m5,"BUY") or mss(m15,"BUY")
     bear_mss = mss(m5,"SELL") or mss(m15,"SELL")
-    add("MSS / CHoCH", bull_mss or bear_mss, "Bullish structure shift" if bull_mss else "Bearish structure shift" if bear_mss else "No valid displacement break")
+    # Detect a recent confirmed structure break, not only a break on the very last candle.
+    # Use closed candles (-2 onward) so a forming M5 candle cannot create a false signal.
+    def recent_break(df, side, bars=4, window=18):
+        end = len(df) - 1  # exclude the latest possibly-forming candle
+        for pos in range(end - 1, max(window, end - bars) - 1, -1):
+            prior = df.iloc[max(0, pos-window):pos]
+            candle = df.iloc[pos]
+            if len(prior) < window:
+                continue
+            if side == "BUY" and candle.close > prior.high.max() and candle.close > candle.open:
+                return True, float(prior.high.max())
+            if side == "SELL" and candle.close < prior.low.min() and candle.close < candle.open:
+                return True, float(prior.low.min())
+        return False, None
+
+    recent_bull_break, bull_break_level = recent_break(m5, "BUY")
+    recent_bear_break, bear_break_level = recent_break(m5, "SELL")
+    bull_mss = bull_mss or recent_bull_break
+    bear_mss = bear_mss or recent_bear_break
+    add("MSS / CHoCH", bull_mss or bear_mss, "Recent bullish structure break" if recent_bull_break else "Recent bearish structure break" if recent_bear_break else "Bullish structure shift" if bull_mss else "Bearish structure shift" if bear_mss else "No valid displacement break")
     # Candle confirmation: engulfing or strong rejection wick/body ratio.
     prev, cur = m5.iloc[-2], m5.iloc[-1]
     bull_engulf = cur.close>cur.open and prev.close<prev.open and cur.close>=prev.open and cur.open<=prev.close
     bear_engulf = cur.close<cur.open and prev.close>prev.open and cur.close<=prev.open and cur.open>=prev.close
     add("M5 candle confirmation", bull_engulf or bear_engulf, "Bullish engulfing" if bull_engulf else "Bearish engulfing" if bear_engulf else "No qualifying engulfing candle")
 
-    side = None
-    if directional=="BULLISH" and zone=="DISCOUNT" and sweep_bull and bull_mss and bull_engulf:
-        side="BUY"
-    elif directional=="BEARISH" and zone=="PREMIUM" and sweep_bear and bear_mss and bear_engulf:
-        side="SELL"
-    # Lower-timeframe opposition is treated as a reversal watch, never an automatic countertrend entry.
-    ltf_biases = [tf_info["M15"]["bias"], tf_info["M5"]["bias"]]
-    reversal_watch = directional in ("BULLISH", "BEARISH") and any(b not in (directional, "NEUTRAL") for b in ltf_biases)
-    add("LTF reversal / continuation", not reversal_watch, "M15/M5 agree with H4/H1 narrative" if not reversal_watch else f"Countertrend move detected: M15={ltf_biases[0]}, M5={ltf_biases[1]}; wait for confirmed shift")
+    # Independent setup engines. All candle-based decisions use the last CLOSED candle.
+    signal_candle = m5.iloc[-2]
+    previous_candle = m5.iloc[-3]
+    candle_range = max(float(signal_candle.high - signal_candle.low), 1e-12)
+    body_ratio = abs(float(signal_candle.close - signal_candle.open)) / candle_range
+    close_near_low = (float(signal_candle.close) - float(signal_candle.low)) / candle_range <= 0.32
+    close_near_high = (float(signal_candle.high) - float(signal_candle.close)) / candle_range <= 0.32
+    bearish_displacement = bool(signal_candle.close < signal_candle.open and body_ratio >= 0.50 and close_near_low)
+    bullish_displacement = bool(signal_candle.close > signal_candle.open and body_ratio >= 0.50 and close_near_high)
+    bearish_momentum = bool(signal_candle.close < signal_candle.open and signal_candle.close < previous_candle.close)
+    bullish_momentum = bool(signal_candle.close > signal_candle.open and signal_candle.close > previous_candle.close)
+    atr_probe = _atr(m5, settings.get("atr_period",14))
+    atr_probe_value = float(atr_probe.iloc[-2]) if len(atr_probe) > 1 and pd.notna(atr_probe.iloc[-2]) else None
+    max_chase_atr = float(settings.get("max_chase_atr", 1.75))
+
+    # Fresh BOS detector: only completed candles are evaluated.
+    m15_bull_break, m15_bull_level = recent_break(m15, "BUY", bars=4, window=12)
+    m15_bear_break, m15_bear_level = recent_break(m15, "SELL", bars=4, window=12)
+    bear_distance = abs(price - bear_break_level) if bear_break_level is not None else None
+    bull_distance = abs(price - bull_break_level) if bull_break_level is not None else None
+    bear_continuation = bool(directional == "BEARISH" and recent_bear_break and bearish_displacement
+        and atr_probe_value and bear_distance is not None and price < bear_break_level
+        and bear_distance <= atr_probe_value * max_chase_atr)
+    bull_continuation = bool(directional == "BULLISH" and recent_bull_break and bullish_displacement
+        and atr_probe_value and bull_distance is not None and price > bull_break_level
+        and bull_distance <= atr_probe_value * max_chase_atr)
+
+    bull_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BULLISH")), None)
+    bear_pullback_zone = next((z for z in (fvg, ob) if z and z.get("type", "").startswith("BEARISH")), None)
+    in_bull_poi = bool(bull_pullback_zone and bull_pullback_zone["low"] <= price <= bull_pullback_zone["high"])
+    in_bear_poi = bool(bear_pullback_zone and bear_pullback_zone["low"] <= price <= bear_pullback_zone["high"])
+    bull_pullback = bool(directional == "BULLISH" and in_bull_poi and bullish_momentum)
+    bear_pullback = bool(directional == "BEARISH" and in_bear_poi and bearish_momentum)
+
+    # Trend continuation does NOT require a new sweep or fresh BOS every time.
+    # It requires aligned HTF direction, M5 directional structure, closed-candle momentum,
+    # and supportive value-area location (or a fresh BOS/displacement).
+    m5_bias = tf_info["M5"]["bias"]
+    m15_bias = tf_info["M15"]["bias"]
+    bearish_value_support = bool(vp_ok and price < vp["VAL"])
+    bullish_value_support = bool(vp_ok and price > vp["VAH"])
+    bear_trend = bool(directional == "BEARISH" and m5_bias == "BEARISH"
+        and m15_bias in ("BEARISH", "NEUTRAL") and (bearish_momentum or bearish_displacement)
+        and (bearish_value_support or bear_continuation))
+    bull_trend = bool(directional == "BULLISH" and m5_bias == "BULLISH"
+        and m15_bias in ("BULLISH", "NEUTRAL") and (bullish_momentum or bullish_displacement)
+        and (bullish_value_support or bull_continuation))
+
+    # Reversal engine remains intentionally stricter than continuation.
+    classic_buy = directional == "BULLISH" and zone == "DISCOUNT" and sweep_bull and bull_mss and (bull_engulf or bullish_displacement)
+    classic_sell = directional == "BEARISH" and zone == "PREMIUM" and sweep_bear and bear_mss and (bear_engulf or bearish_displacement)
+    setup_candidates = []
+    if classic_buy: setup_candidates.append(("BUY", "SWEEP REVERSAL", 6))
+    if classic_sell: setup_candidates.append(("SELL", "SWEEP REVERSAL", 6))
+    if bull_pullback: setup_candidates.append(("BUY", "PULLBACK · BULLISH POI RETEST", 5))
+    if bear_pullback: setup_candidates.append(("SELL", "PULLBACK · BEARISH POI RETEST", 5))
+    if bull_continuation or bull_trend: setup_candidates.append(("BUY", "TREND CONTINUATION", 4))
+    if bear_continuation or bear_trend: setup_candidates.append(("SELL", "TREND CONTINUATION", 4))
+
+    # Breakout engine creates conditional STOP orders; it is not mislabeled as a market entry.
+    breakout_side = None
+    if directional == "BEARISH" and (recent_bear_break or m15_bear_break) and bearish_displacement:
+        breakout_side = "SELL"
+        setup_candidates.append(("SELL", "BREAKOUT · BEARISH BOS", 3))
+    elif directional == "BULLISH" and (recent_bull_break or m15_bull_break) and bullish_displacement:
+        breakout_side = "BUY"
+        setup_candidates.append(("BUY", "BREAKOUT · BULLISH BOS", 3))
+
+    side, setup_type = (None, "NONE")
+    if setup_candidates:
+        side, setup_type, _ = sorted(setup_candidates, key=lambda x: x[2], reverse=True)[0]
+
+    # Neutral M15 is a lagging/partial read, not a countertrend conflict.
+    # Only an explicitly opposite LTF bias blocks the directional plan.
+    ltf_opposed = any(b not in (directional, "NEUTRAL") for b in (m15_bias, m5_bias)) if directional in ("BULLISH", "BEARISH") else True
+    ltf_aligned = directional in ("BULLISH", "BEARISH") and m5_bias == directional and m15_bias in (directional, "NEUTRAL")
+    ltf_conflict_resolved = (side == "SELL" and directional == "BEARISH" and m5_bias == "BEARISH" and m15_bias == "NEUTRAL") or (side == "BUY" and directional == "BULLISH" and m5_bias == "BULLISH" and m15_bias == "NEUTRAL")
+    reversal_watch = ltf_opposed
+    ltf_detail = (f"M5 aligned with {directional}; M15 neutral (partial, not blocking)" if ltf_conflict_resolved
+                  else f"M15/M5 align with {directional}" if ltf_aligned
+                  else f"Countertrend conflict: M15={m15_bias}, M5={m5_bias}")
+    add("LTF reversal / continuation", ltf_aligned and not reversal_watch, ltf_detail, warning=ltf_conflict_resolved)
+
     vp_location = "UNAVAILABLE"
     if vp_ok:
         vp_location = "ABOVE VAH" if price > vp["VAH"] else "BELOW VAL" if price < vp["VAL"] else "INSIDE VALUE AREA"
     add("Volume Profile location", vp_ok, f"Current price is {vp_location}" if vp_ok else "No usable volume profile", warning=not vp_ok)
-    # Stops beyond latest local extreme plus ATR safety buffer.
+
     atr_series = _atr(m5, settings.get("atr_period",14))
-    atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else None
+    atr = float(atr_series.iloc[-2]) if len(atr_series) > 1 and pd.notna(atr_series.iloc[-2]) else None
     entry, sl, tp1, tp2 = price, None, None, None
-    if side and atr and atr>0:
+
+    def structural_target(side_name, from_price):
+        """Nearest confirmed external swing target in the trade direction."""
+        candidates = []
+        for frame in (h1, h4):
+            highs, lows = _swings(frame.tail(180))
+            levels = highs if side_name == "BUY" else lows
+            for _, level in levels:
+                level = float(level)
+                if (level - from_price) * (1 if side_name == "BUY" else -1) > 0:
+                    candidates.append(level)
+        if candidates:
+            return min(candidates) if side_name == "BUY" else max(candidates)
+        # Last-resort structural boundary from the recent H4 dealing range.
+        boundary = float(h4.tail(80).high.max() if side_name == "BUY" else h4.tail(80).low.min())
+        return boundary if (boundary - from_price) * (1 if side_name == "BUY" else -1) > 0 else None
+
+    if side and atr and atr > 0:
         recent = m5.tail(24)
-        buffer = atr*0.20
-        sl = float(recent.low.min()-buffer) if side=="BUY" else float(recent.high.max()+buffer)
-        # Targets are taken directly from market structure and liquidity.
-        liquidity_target = h4_liq["BSL"] if side=="BUY" else h4_liq["SSL"]
-        direction_sign = 1 if side=="BUY" else -1
-        if liquidity_target is not None and (float(liquidity_target)-entry)*direction_sign > 0:
+        buffer = atr * 0.20
+        sl = float(recent.low.min() - buffer) if side == "BUY" else float(recent.high.max() + buffer)
+        liquidity_target = structural_target(side, entry)
+        if liquidity_target is not None:
             tp2 = float(liquidity_target)
             tp1 = entry + (tp2-entry)*0.5
-    add("ATR / stop integrity", atr is not None and atr>0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
-    add("Liquidity target", tp2 is not None, "Structural liquidity target identified" if tp2 is not None else "No valid external liquidity target identified")
+    add("ATR / stop integrity", atr is not None and atr > 0, f"ATR={atr:.5f}" if atr else "ATR unavailable; stop cannot be validated")
+    add("Liquidity target", tp2 is not None, "Structural swing target identified" if tp2 is not None else "No valid external structural target identified")
 
-    passed_hard = directional in ["BULLISH","BEARISH"] and side is not None and sl is not None and tp2 is not None and session_ok and not reversal_watch
+    # Market confirmation is strategy-specific. No universal sweep/engulfing gate.
+    market_confirmation = bool(
+        side and ((side == "SELL" and (bear_trend or bear_continuation or bear_pullback or classic_sell))
+                  or (side == "BUY" and (bull_trend or bull_continuation or bull_pullback or classic_buy)) )
+    )
+    passed_hard = bool(directional in ("BULLISH", "BEARISH") and market_confirmation and sl is not None
+                       and tp2 is not None and session_ok and not reversal_watch and ltf_aligned)
     status = "CONFIRMED SETUP" if passed_hard else "WAIT / NO TRADE"
-    reason = "All mandatory technical execution conditions passed" if passed_hard else "At least one mandatory technical condition is missing or conflicting"
+    reason = (f"{setup_type}: strategy-specific confirmation, structural stop and target are valid"
+              if passed_hard else "No strategy currently has all of its own entry, invalidation and target conditions")
+
+    market_order = None
+    if passed_hard:
+        market_order = {"type":"MARKET", "side":side, "entry":float(entry), "sl":float(sl),
+                        "tp1":float(tp1), "tp2":float(tp2), "status":"READY",
+                        "reason":reason}
+
+    # Pending breakout is independent from the MARKET decision.
+    pending_order = None
+    pending_side = breakout_side or ("SELL" if directional == "BEARISH" else "BUY" if directional == "BULLISH" else None)
+    if pending_side and atr_probe_value and atr_probe_value > 0 and session_ok and not reversal_watch:
+        recent_closed = m5.iloc[-13:-1]
+        trigger_buffer = max(atr_probe_value * 0.05, float(market.get("pip", 0.0001)) * 2)
+        trigger = float(recent_closed.low.min() - trigger_buffer) if pending_side == "SELL" else float(recent_closed.high.max() + trigger_buffer)
+        pending_sl = float(m5.tail(24).high.max() + atr_probe_value * 0.20) if pending_side == "SELL" else float(m5.tail(24).low.min() - atr_probe_value * 0.20)
+        target = structural_target(pending_side, trigger)
+        sign = 1 if pending_side == "BUY" else -1
+        # Only publish a pending plan when breakout direction, stop and target are geometrically valid.
+        breakout_context = (pending_side == "SELL" and directional == "BEARISH" and m5_bias == "BEARISH") or (pending_side == "BUY" and directional == "BULLISH" and m5_bias == "BULLISH")
+        if breakout_context and target is not None and (float(target)-trigger)*sign > 0 and (trigger-pending_sl)*sign > 0:
+            pending_tp2 = float(target)
+            pending_tp1 = trigger + (pending_tp2-trigger)*0.5
+            pending_order = {"type":"PENDING STOP", "side":pending_side, "entry":trigger,
+                "sl":pending_sl, "tp1":pending_tp1, "tp2":pending_tp2,
+                "status":"WAITING FOR TRIGGER", "cancel_if":"Cancel if price invalidates the recent structure before activation",
+                "reason":"Conditional break of the recent closed-candle range; not a market entry"}
+
     if side is None: side = "WAIT"
     chart = m15.tail(120)
     source_names = sorted(set(m.get("source","") for m in metas.values() if m.get("source") not in ["","Unavailable"]))
@@ -512,37 +568,31 @@ def analyze_market(symbol, market, hub, settings):
                 "detail":f"{passed_count}/{total} checks passed" + (f" · {warning_count} informational warning(s)" if warning_count else "")}
     by_name = {x["name"]:x for x in checklist}
     stages = [
-        stage("CONTEXT", [by_name[n] for n in ["Multi-timeframe data","HTF alignment","Trading session"]]),
+        stage("CONTEXT", [by_name[n] for n in ["Multi-timeframe data","Data freshness","HTF alignment","Trading session"]]),
         stage("NARRATIVE", [by_name[n] for n in ["Liquidity sweep","Institutional POI","Volume Profile","Premium / Discount","Volume Profile location"]]),
         stage("EXECUTION", [by_name[n] for n in ["MSS / CHoCH","M5 candle confirmation","LTF reversal / continuation"]]),
         stage("TRADE PLAN", [by_name[n] for n in ["ATR / stop integrity","Liquidity target"]]),
     ]
-    opportunities = _opportunity_hunter(frames, tf_info, settings.get("atr_period",14))
-    confirmed_opportunities = [x for x in opportunities if x["status"] == "CONFIRMED"]
-    selected_strategy = "CORE SMC EXECUTION"
-    tp3 = None
-    # If the strict legacy gate says WAIT, promote the best independently confirmed engine setup.
-    if status != "CONFIRMED SETUP" and confirmed_opportunities:
-        best = confirmed_opportunities[0]
-        status, side, reason = "CONFIRMED SETUP", best["side"], f"Confirmed by {best['strategy']} · quality {best['score']}/100"
-        entry, sl, tp1, tp2, tp3 = best["entry"], best["sl"], best["tp1"], best["tp2"], best["tp3"]
-        selected_strategy = best["strategy"]
     return {
-        "symbol":symbol,"status":status,"side":side,"reason":reason,"strategy":selected_strategy,"opportunities":opportunities,
-        "confirmed_opportunities":confirmed_opportunities,"entry":entry if side!="WAIT" else None,
-        "sl":sl,"tp1":tp1,"tp2":tp2,"tp3":tp3,"atr":atr,
+        "symbol":symbol,"status":status,"side":side,"reason":reason,"current_price":price,"entry":entry if side!="WAIT" else None,
+        "sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,
+        "market_order":market_order,"pending_order":pending_order,
         "timeframes":tf_info,"volume_profile":vp,"checklist":checklist,"stages":stages,"data_meta":metas,
         "source":", ".join(source_names) if source_names else "Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,
+        "session":session,"zone":zone,"fvg":fvg,"ob":ob,"liquidity":h4_liq,"chart":chart,"setup_type":setup_type,"setup_candidates":[{"side":x[0],"setup":x[1],"priority":x[2]} for x in setup_candidates],
+        "strategy_engines":{"trend_continuation":bool(bear_trend or bull_trend or bear_continuation or bull_continuation),
+            "pullback":bool(bear_pullback or bull_pullback), "reversal":bool(classic_buy or classic_sell),
+            "breakout":bool(breakout_side)},
         "warnings":errors,
         "partial_pct":settings.get("partial_pct",50)
     }
 
 def _empty_result(symbol, metas, errors, tf_info, checklist):
     return {"symbol":symbol,"status":"DATA INCOMPLETE — NO TRADE","side":"WAIT","reason":"Required market data is unavailable; no signal will be generated.",
-            "entry":None,"sl":None,"tp1":None,"tp2":None,"tp3":None,"atr":None,"strategy":"N/A","opportunities":[],"confirmed_opportunities":[],
+            "entry":None,"sl":None,"tp1":None,"tp2":None,"atr":None,
+            "market_order":None,"pending_order":None,
             "timeframes":tf_info,"volume_profile":{"POC":None,"VAH":None,"VAL":None,"HVN":None},
-            "checklist":checklist,"opportunities":[],"confirmed_opportunities":[],"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","TRADE PLAN"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "checklist":checklist,"stages":[{"name":n,"passed":False,"status":"FAIL","detail":"Required market data is incomplete"} for n in ["CONTEXT","NARRATIVE","EXECUTION","MANAGEMENT"]],"data_meta":metas,"source":"Unavailable","analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "session":"N/A","zone":"N/A","fvg":None,"ob":None,"liquidity":{},"chart":None,"warnings":errors}
 
 
@@ -580,43 +630,13 @@ def render_signal(r):
       <div style="font-family:Orbitron;color:{color};font-size:25px;font-weight:700;margin:8px 0;">{r['status']} · {r['side']}</div>
       <div style="color:#c9c9c9;">{r['reason']}</div>
     </div>""", unsafe_allow_html=True)
-    a,b,c,d,e = st.columns(5)
-    for col, label, key in [(a,"ENTRY","entry"),(b,"STOP LOSS","sl"),(c,"TP1","tp1"),(d,"TP2","tp2"),(e,"TP3","tp3")]:
+    a,b,c,d = st.columns(4)
+    for col, label, key in [(a,"ENTRY","entry"),(b,"STOP LOSS","sl"),(c,"TP1","tp1"),(d,"TP2","tp2")]:
         val = r.get(key)
         col.metric(label, f"{val:.5f}" if isinstance(val,(int,float)) else "—")
     x,y = st.columns(2)
     x.metric("SESSION", r.get("session","N/A"))
-    y.metric("SETUP", r.get("strategy", "STRUCTURE + LIQUIDITY"))
-
-def render_opportunities(items):
-    st.markdown("### OPPORTUNITY HUNTER · FOUR INDEPENDENT ENGINES")
-    if not items:
-        st.info("No engine has a valid setup yet. The scanner is waiting for strategy-specific evidence.")
-        return
-    confirmed = [x for x in items if x["status"] == "CONFIRMED"]
-    watch = [x for x in items if x["status"] != "CONFIRMED"]
-    a,b = st.columns(2)
-    a.metric("CONFIRMED OPPORTUNITIES", len(confirmed))
-    b.metric("WATCHLIST SETUPS", len(watch))
-    for item in items:
-        color = "#4bc58a" if item["status"] == "CONFIRMED" else "#d9a441"
-        with st.container(border=True):
-            top = st.columns([2,1,1])
-            top[0].markdown(f"**{item['strategy']} · {item['side']}**")
-            top[1].markdown(f"**{item['status']}**")
-            top[2].metric("QUALITY", f"{item['score']}/100")
-            if item["status"] == "CONFIRMED":
-                cols = st.columns(5)
-                for col,label,key in zip(cols,["ENTRY","STOP","TP1","TP2","TP3"],["entry","sl","tp1","tp2","tp3"]):
-                    val=item.get(key)
-                    col.metric(label, f"{val:.5f}" if isinstance(val,(int,float)) else "—")
-                st.caption(f"Risk plan: {item['risk_reward']} · Invalidation: {item['invalidation']}")
-            else:
-                st.caption("WATCH ONLY — no entry is authorized until every strategy-specific trigger is confirmed.")
-            passed = [k for k,v in item["checks"].items() if v]
-            missing = [k for k,v in item["checks"].items() if not v]
-            st.caption("Passed: " + (", ".join(passed) if passed else "None") + " · Missing: " + (", ".join(missing) if missing else "None"))
-
+    y.metric("SETUP", r.get("setup_type", "STRUCTURE + LIQUIDITY"))
 
 def render_stage(stage):
     passed = stage["passed"]
@@ -658,6 +678,8 @@ if "settings" not in st.session_state:
     st.session_state.settings = DEFAULT_SETTINGS.copy()
 if "last_analysis" not in st.session_state:
     st.session_state.last_analysis = None
+if "qualified_trade_scan" not in st.session_state:
+    st.session_state.qualified_trade_scan = None
 if "data_hub" not in st.session_state:
     st.session_state.data_hub = MarketDataHub()
 
@@ -680,8 +702,9 @@ with st.sidebar:
     st.session_state.settings["partial_pct"] = st.slider("TP1 partial close (%)", 10, 90, int(st.session_state.settings["partial_pct"]), 5)
     st.divider()
     run = st.button("▶ RUN FULL ANALYSIS", type="primary", use_container_width=True)
+    scan = st.button("🔎 SCAN QUALIFIED TRADES", use_container_width=True)
     check = st.button("CHECK DATA CONNECTIONS", use_container_width=True)
-    st.caption("The system analyzes only the selected symbol. No automatic order execution.")
+    st.caption("Full analysis runs on the selected symbol; the scan checks every supported market. No automatic order execution.")
 
 st.markdown("### MARKET OVERVIEW")
 now_local = datetime.now(ZoneInfo("Africa/Cairo"))
@@ -690,6 +713,7 @@ c1.metric("LOCAL TIME", now_local.strftime("%H:%M:%S"))
 c2.metric("MARKET", asset_class.upper())
 c3.metric("SELECTED SYMBOL", symbol)
 c4.metric("ENGINE", "READY")
+
 
 hub: MarketDataHub = st.session_state.data_hub
 
@@ -704,6 +728,79 @@ if run:
     with st.spinner(f"Collecting multi-timeframe data and analyzing {symbol}..."):
         result = analyze_market(symbol, MARKETS[symbol], hub, st.session_state.settings)
         st.session_state.last_analysis = result
+
+if scan:
+    scan_symbols = list(MARKETS.keys())
+    qualified = []
+    scan_errors = []
+    progress = st.progress(0, text="Starting market-wide scan...")
+    status_line = st.empty()
+    for index, scan_symbol in enumerate(scan_symbols, start=1):
+        status_line.caption(f"Scanning {scan_symbol} ({index}/{len(scan_symbols)})")
+        try:
+            scan_result = analyze_market(
+                scan_symbol, MARKETS[scan_symbol], hub, st.session_state.settings
+            )
+            # Show both fully confirmed market plans and valid conditional pending plans.
+            market_plan = scan_result.get("market_order")
+            pending_plan = scan_result.get("pending_order")
+            if market_plan and market_plan.get("side") in ("BUY", "SELL"):
+                item = dict(scan_result)
+                item["scan_order"] = market_plan
+                item["order_kind"] = "MARKET"
+                item["side"] = market_plan["side"]
+                qualified.append(item)
+            elif pending_plan and pending_plan.get("side") in ("BUY", "SELL"):
+                item = dict(scan_result)
+                item["scan_order"] = pending_plan
+                item["order_kind"] = "PENDING STOP"
+                item["side"] = pending_plan["side"]
+                qualified.append(item)
+        except Exception as exc:
+            scan_errors.append(f"{scan_symbol}: {str(exc)[:160]}")
+        progress.progress(index / len(scan_symbols), text=f"Scanned {index}/{len(scan_symbols)} markets")
+    progress.empty()
+    status_line.empty()
+    st.session_state.qualified_trade_scan = {
+        "results": qualified,
+        "errors": scan_errors,
+        "scanned": len(scan_symbols),
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+
+# Market-wide qualified setups are kept visible until the next scan.
+scan_state = st.session_state.qualified_trade_scan
+if scan_state is not None:
+    st.markdown("### QUALIFIED TRADING PAIRS")
+    st.caption(
+        f"Last scan: {scan_state['time']} · Markets scanned: {scan_state['scanned']} · "
+        f"Qualified orders: {len(scan_state['results'])}"
+    )
+    if scan_state["results"]:
+        scan_state["results"].sort(key=lambda x: (0 if x.get("order_kind") == "MARKET" else 1, -max([c.get("priority",0) for c in x.get("setup_candidates",[])] or [0])))
+        for setup in scan_state["results"]:
+            side_color = "#36c98f" if setup["side"] == "BUY" else "#ff6262"
+            st.markdown(
+                f'''<div class="bp-card" style="border-left:4px solid {side_color};margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <strong style="font-size:18px;">{setup['symbol']}</strong>
+                <strong style="color:{side_color};">{setup['side']} · {setup.get('order_kind','MARKET')}</strong></div>
+                <small style="display:block;margin-top:6px;color:#d6b45b;">{setup.get('setup_type','STRUCTURE + LIQUIDITY')}</small>
+                <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;">
+                <span>{'TRIGGER' if setup.get('order_kind') == 'PENDING STOP' else 'ENTRY'} <b>{setup['scan_order']['entry']:.5f}</b></span>
+                <span>SL <b>{setup['scan_order']['sl']:.5f}</b></span>
+                <span>TP1 <b>{setup['scan_order']['tp1']:.5f}</b></span>
+                <span>TP2 <b>{setup['scan_order']['tp2']:.5f}</b></span></div>
+                <small>{setup.get('analysis_time','')} · {setup.get('source','')}</small></div>''',
+                unsafe_allow_html=True,
+            )
+    else:
+        st.info("No pair has completed every mandatory entry condition. No trade is currently qualified.")
+    if scan_state["errors"]:
+        with st.expander("Scan data errors"):
+            for error in scan_state["errors"]:
+                st.caption(error)
+
 
 result = st.session_state.last_analysis
 if result is not None and result.get("symbol") != symbol:
@@ -723,7 +820,41 @@ if result is None:
 else:
     st.markdown("---")
     render_signal(result)
-    render_opportunities(result.get("opportunities", []))
+    st.markdown("### EXECUTION ORDERS · MARKET + PENDING")
+    market_plan = result.get("market_order")
+    pending_plan = result.get("pending_order")
+    order_cols = st.columns(2)
+    with order_cols[0]:
+        if market_plan:
+            color = "#36c98f" if market_plan["side"] == "BUY" else "#ff6262"
+            st.markdown(f"""<div class="bp-card" style="border-left:4px solid {color};">
+            <b style="color:{color};">{market_plan['side']} · MARKET ORDER</b><br>
+            <small>Immediate entry plan · confirmed conditions</small><hr>
+            ENTRY <b>{market_plan['entry']:.5f}</b><br>SL <b>{market_plan['sl']:.5f}</b><br>
+            TP1 <b>{market_plan['tp1']:.5f}</b><br>TP2 <b>{market_plan['tp2']:.5f}</b></div>""", unsafe_allow_html=True)
+        else:
+            st.info("No confirmed market order. The engine will not force an immediate entry.")
+    with order_cols[1]:
+        if pending_plan:
+            color = "#36c98f" if pending_plan["side"] == "BUY" else "#ff6262"
+            st.markdown(f"""<div class="bp-card" style="border-left:4px solid {color};">
+            <b style="color:{color};">{pending_plan['side']} · PENDING STOP</b><br>
+            <small>WAITING FOR TRIGGER · conditional order</small><hr>
+            TRIGGER <b>{pending_plan['entry']:.5f}</b><br>SL <b>{pending_plan['sl']:.5f}</b><br>
+            TP1 <b>{pending_plan['tp1']:.5f}</b><br>TP2 <b>{pending_plan['tp2']:.5f}</b><br>
+            <small>{pending_plan['cancel_if']}</small></div>""", unsafe_allow_html=True)
+        else:
+            st.info("No valid pending trigger currently. Waiting for a fresh BOS + displacement + liquidity target.")
+    st.caption("These are analytical order plans only. No broker order is placed automatically.")
+    st.markdown("### STRATEGY ENGINE STATUS")
+    engine_state = result.get("strategy_engines", {})
+    engine_cols = st.columns(4)
+    for col, (engine_key, engine_label) in zip(engine_cols, [
+        ("trend_continuation", "TREND CONTINUATION"), ("pullback", "PULLBACK"),
+        ("reversal", "SWEEP REVERSAL"), ("breakout", "BREAKOUT")
+    ]):
+        active = bool(engine_state.get(engine_key, False))
+        col.metric(engine_label, "SETUP FOUND" if active else "NO SETUP")
     st.markdown("### SOP STAGE MONITOR")
     stages = st.columns(4)
     for col, stage in zip(stages, result["stages"]):
@@ -760,4 +891,4 @@ else:
     st.caption("Educational decision-support software. Signals are conditional scenarios, not guaranteed outcomes or financial advice.")
 
 st.markdown("---")
-st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.1.0 · OPPORTUNITY HUNTER · DATA-DRIVEN</div>', unsafe_allow_html=True)
+st.markdown('<div class="bp-footer">BLACK PYRAMID · BUILD 1.0.0 · DATA-DRIVEN · NO TRADE IS A VALID DECISION</div>', unsafe_allow_html=True)
